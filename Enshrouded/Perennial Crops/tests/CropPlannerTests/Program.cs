@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using PerennialCrops;
@@ -31,13 +32,20 @@ void Check(bool condition, string what)
     }
 }
 
-var start = new ProcessStartInfo("py", new[] { "-3.14", "-I", Path.Combine(AppContext.BaseDirectory, "snapshot_reader.py"), snapshot.FullName })
+var start = new ProcessStartInfo(OperatingSystem.IsWindows() ? "py" : "python3")
 {
     RedirectStandardInput = true,
     RedirectStandardOutput = true,
     UseShellExecute = false,
 };
-using Process reader = Process.Start(start) ?? throw new InvalidOperationException("py could not start");
+if (OperatingSystem.IsWindows())
+{
+    start.ArgumentList.Add("-3.14");
+}
+start.ArgumentList.Add("-I");
+start.ArgumentList.Add(Path.Combine(AppContext.BaseDirectory, "snapshot_reader.py"));
+start.ArgumentList.Add(snapshot.FullName);
+using Process reader = Process.Start(start) ?? throw new InvalidOperationException($"{start.FileName} could not start");
 // A hard ceiling: a reader that stops answering fails the run instead of hanging it.
 var watchdog = Task.Delay(TimeSpan.FromMinutes(3)).ContinueWith(_ =>
 {
@@ -77,7 +85,7 @@ Check(hazelnut != Guid.Empty && banana != Guid.Empty && chest != Guid.Empty && c
 CropPlan plan = CropPlanner.Plan(Read, 600, 600, true);
 Console.WriteLine(plan.Summary);
 
-// Eternal Harvest 0.3.0's report on the same game build: 64 plants, 44 refill plants of which 5 native, 20 growth only.
+// Both game layouts have 64 plants, 44 refill plants of which 5 native, and 20 growth only.
 Check(plan.GrowthRoots == 64, $"64 planted growth roots (got {plan.GrowthRoots})");
 Check(plan.MadePerennial == 39, $"39 crops made perennial (got {plan.MadePerennial})");
 Check(plan.AlreadyPerennial == 5, $"5 already perennial: banana, coconut, coffee, date palm, hazelnut (got {plan.AlreadyPerennial})");
@@ -126,11 +134,39 @@ Check(plan.HitStages.GetValueOrDefault("Scatter_Loot_Grassland_Above_Tree_01_d")
 Check(!plan.HitStages.Keys.Any(plan.PerennialStages.Contains), "no perennial ripe stage is hit");
 Check(!plan.HitRoots.ContainsKey("T7_Plant_Growth_Artichoke") && !plan.HitRoots.ContainsKey("T7_Plant_Growth_Cabbage"), "artichoke and cabbage are never hit");
 var hitStages = new Dictionary<string, bool> { ["aloe"] = false, ["tree"] = true, ["cactus"] = false };
-Check(HarvestRules.TakesHit("aloe", "aloe", hitStages, false, false), "hit: same kind taken");
-Check(!HarvestRules.TakesHit("aloe", "cactus", hitStages, false, false) && HarvestRules.TakesHit("aloe", "cactus", hitStages, true, false), "hit: another kind only with Harvest Any Crop");
-Check(!HarvestRules.TakesHit("tree", "tree", hitStages, false, false) && HarvestRules.TakesHit("tree", "tree", hitStages, false, true), "hit: trees only with Fell Trees");
-Check(!HarvestRules.TakesHit("aloe", "tree", hitStages, true, false), "hit: Harvest Any Crop takes no tree without Fell Trees");
-Check(!HarvestRules.TakesHit("aloe", "tomato", hitStages, true, true), "hit: a crop picked with E is never hit");
+Check(HarvestRules.TakesHit("aloe", "aloe", hitStages, false, true, false), "hit: same kind taken");
+Check(!HarvestRules.TakesHit("aloe", "cactus", hitStages, false, true, false) && HarvestRules.TakesHit("aloe", "cactus", hitStages, true, true, false), "hit: another kind only with Harvest Any Crop");
+Check(!HarvestRules.TakesHit("tree", "tree", hitStages, false, true, false) && HarvestRules.TakesHit("tree", "tree", hitStages, false, true, true), "hit: trees only with Fell Trees");
+Check(!HarvestRules.TakesHit("aloe", "tree", hitStages, true, true, false), "hit: Harvest Any Crop takes no tree without Fell Trees");
+Check(!HarvestRules.TakesHit("aloe", "tomato", hitStages, true, true, true), "hit: a crop picked with E is never hit");
+
+Check(!HarvestRules.TakesHit("tree", "aloe", hitStages, true, false, true), "tree harvest leaves plants alone when Hit Plants is off");
+Check(HarvestRules.TakesHit("tree", "tree", hitStages, true, false, true), "tree-only harvest still takes trees");
+
+string? Inspect(uint id) => id.ToString();
+Check(HarvestRules.InspectHitSource<uint, string>(false, 7, _ => throw new InvalidOperationException("spawn unavailable")) == null,
+    "missing hit services skip pickup source inspection");
+Check(HarvestRules.InspectHitSource<uint, string>(true, 7, Inspect) == "7", "ready hit services inspect the pickup source");
+
+var pendingHits = new PendingHits();
+for (uint id = 1; id <= 10; id++)
+{
+    Check(pendingHits.Enqueue(1, id, id + 100), "reserve a new hit target");
+}
+Check(!pendingHits.Enqueue(2, 42, 110), "an overlapping harvest cannot reserve the same target through another root");
+var attempted = new List<uint>();
+// Simulate stale plants: every dispatch returns without landing a hit.
+pendingHits.DispatchStep((player, root) => attempted.Add(root));
+Check(attempted.SequenceEqual(new uint[] { 1, 2, 3, 4, 5, 6, 7, 8 }), "failed hits consume the eight-attempt tick budget");
+Check(!pendingHits.Enqueue(2, 42, 110), "a deferred target stays reserved across ticks");
+pendingHits.DispatchStep((player, root) => attempted.Add(root));
+Check(attempted.SequenceEqual(Enumerable.Range(1, 10).Select(id => (uint)id)), "remaining hits run once on the next tick");
+Check(pendingHits.Enqueue(2, 42, 110), "a failed target can be retried after dispatch");
+pendingHits.Clear();
+Check(pendingHits.Enqueue(2, 42, 110), "world reset releases pending reservations");
+attempted.Clear();
+pendingHits.DispatchStep((player, root) => attempted.Add(root));
+Check(attempted.SequenceEqual(new uint[] { 42 }), "world reset discards queued hits");
 
 TemplatePatch Stage(string name) => plan.Patches.Single(p => p.TemplateName == name);
 List<ItemAssignment> ItemsOf(string name) => plan.Items.Where(i => i.TemplateName == name).OrderBy(i => i.Slot).ToList();
@@ -147,6 +183,54 @@ Check(tomato.CopyComponents.GetValueOrDefault("ModelRenderHint") == chandelier &
     "tomato: hides while regrowing (the chest's empty toggle, the chandelier's inverted model)");
 Check(Equals(tomato.Set.GetValueOrDefault("InventoryEmptyState.toggleVFX"), false), "tomato: no chest VFX on the empty toggle");
 
+// The two donor layouts differ in the presence of the legacy client lock.
+const string ClientLock = "ClientInteractionLock";
+string hazelnutQuery = "template:" + CropPlanner.HazelnutDonor;
+GameRecord hazelnutRecord = Read(hazelnutQuery)!;
+bool snapshotHasClientLock = CropPlanner.Component(hazelnutRecord.Value, ClientLock) != null;
+Check(tomato.CopyComponents.ContainsKey(ClientLock) == snapshotHasClientLock, "tomato: client lock follows the real donor");
+GameRecord HazelnutWithout(string type)
+{
+    JsonNode template = JsonNode.Parse(hazelnutRecord.Value.GetRawText())!;
+    JsonArray components = template["components"]!.AsArray();
+    JsonNode? component = components.FirstOrDefault(part => (string?)part?["$type"] == type);
+    if (component != null)
+    {
+        components.Remove(component);
+    }
+    return hazelnutRecord with { Value = JsonSerializer.SerializeToElement(template) };
+}
+
+GameRecord currentHazelnut = HazelnutWithout(ClientLock);
+JsonNode legacyTemplate = JsonNode.Parse(currentHazelnut.Value.GetRawText())!;
+legacyTemplate["components"]!.AsArray().Add(new JsonObject { ["$type"] = ClientLock });
+GameRecord legacyHazelnut = hazelnutRecord with { Value = JsonSerializer.SerializeToElement(legacyTemplate) };
+GameRecord? ReadWithHazelnut(string query, GameRecord donor) => query == hazelnutQuery ? donor : Read(query);
+CropPlan currentLayout = CropPlanner.Plan(q => ReadWithHazelnut(q, currentHazelnut), 600, 600, true);
+CropPlan legacyLayout = CropPlanner.Plan(q => ReadWithHazelnut(q, legacyHazelnut), 600, 600, true);
+var currentConversions = currentLayout.Patches.Where(p => p.CopyComponents.ContainsKey("InteractionLootRefill")).ToList();
+var legacyConversions = legacyLayout.Patches.Where(p => p.CopyComponents.ContainsKey("InteractionLootRefill")).ToList();
+Check(currentConversions.Count == plan.MadePerennial && currentConversions.All(p => !p.CopyComponents.ContainsKey(ClientLock)),
+    "current layout: no conversion copies the absent client lock");
+Check(legacyConversions.Count == plan.MadePerennial && legacyConversions.All(p => p.CopyComponents.GetValueOrDefault(ClientLock) == hazelnut),
+    "legacy layout: every conversion copies the hazelnut's client lock");
+Check(currentLayout.Items.SequenceEqual(legacyLayout.Items) && currentLayout.PerennialStages.SequenceEqual(legacyLayout.PerennialStages),
+    "both layouts produce the same refill assignments and area harvest stages");
+foreach (string required in CropPlanner.RefillParts.Append("InteractionLootRefill"))
+{
+    GameRecord incomplete = HazelnutWithout(required);
+    bool missingComponentRejected = false;
+    try
+    {
+        CropPlanner.Plan(q => ReadWithHazelnut(q, incomplete), 600, 600, true);
+    }
+    catch (InvalidOperationException error) when (error.Message.Contains($"has no {required} ", StringComparison.Ordinal))
+    {
+        missingComponentRejected = true;
+    }
+    Check(missingComponentRejected, $"missing required donor component {required} is rejected");
+}
+
 // Wheat gives two kinds of produce: the banana plant's refill has two slots.
 TemplatePatch wheat = Stage("Plant_Wheat_Grown_Step03_Harvest");
 Check(wheat.CopyComponents.GetValueOrDefault("InteractionLootRefill") == banana, "wheat: two produce, refill copied from the banana plant");
@@ -156,7 +240,23 @@ Check(Equals(wheat.Set.GetValueOrDefault("InventorySetup.availableSlotCount"), 2
 // Cabbage has no inventory, one pickup drop of 2, dropped 5 times; its item comes from the pickup's template.
 TemplatePatch cabbage = Stage("Scatter_Loot_AncientLand_Plant_Cabbage_01_d");
 Check(Equals(cabbage.Set.GetValueOrDefault("InteractionLootRefill.items[0].maxCount"), 10L), "cabbage: 10 per regrowth");
-Check(ItemsOf(cabbage.TemplateName).Count == 1 && ItemsOf(cabbage.TemplateName)[0].Item != Guid.Empty, "cabbage: its produce found through the pickup");
+Guid cabbageItem = Guid.Parse("389aa0da-405f-4ff0-ba49-daf4381aec43");
+Check(ItemsOf(cabbage.TemplateName).Select(i => i.Item).SequenceEqual(new[] { cabbageItem }), "cabbage: refills cabbage leaves");
+JsonElement cabbageStage = Read("template:" + cabbage.TemplateName)!.Value;
+const string CabbagePickup = "resource:b3003227-6cde-4d4c-a21c-6c97df8ce1d1/keen::ecs::TemplateResource/0";
+foreach (string component in new[]
+{
+    """{"$type":"PickupItem","item":"389aa0da-405f-4ff0-ba49-daf4381aec43"}""",
+    """{"$type":"RuntimePickupItem","data":{"itemId":1682430863,"pickupAmount":2}}""",
+})
+{
+    GameRecord pickup = Read(CabbagePickup)! with
+    {
+        Value = JsonDocument.Parse("{\"components\":[" + component + "]}").RootElement.Clone(),
+    };
+    Check(CropPlanner.Harvest(q => q == CabbagePickup ? pickup : Read(q), cabbageStage).SequenceEqual(new[] { (cabbageItem, 10L) }),
+        "cabbage: both pickup layouts resolve the same item and harvest count");
+}
 
 // Red mushrooms give 1 to 2: the refill gives the highest.
 Check(Equals(Stage("T1_Plant_Growth_Mushroom_2_harvest").Set.GetValueOrDefault("InteractionLootRefill.items[0].maxCount"), 2L), "red mushrooms: 2 per regrowth");

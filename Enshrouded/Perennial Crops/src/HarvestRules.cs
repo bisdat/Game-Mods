@@ -27,17 +27,21 @@ public static class HarvestRules
 
     /// <summary>
     /// A planted plant harvested with a hit (tree, bush, Aloe, cactus) around the one a player harvested is hit too when its ripe stage is one area
-    /// harvest hits, it is not a tree or Fell Trees is on, and, unless Harvest Any Crop is on, it is of the same kind (the same ripe stage template).
+    /// harvest hits, its category is enabled, and, unless Harvest Any Crop is on, it is of the same kind (the same ripe stage template).
     /// <paramref name="hitStages"/>: ripe stage template name to true for a tree.
     /// </summary>
-    public static bool TakesHit(string? harvested, string? candidate, IReadOnlyDictionary<string, bool> hitStages, bool anyCrop, bool fellTrees)
+    public static bool TakesHit(string? harvested, string? candidate, IReadOnlyDictionary<string, bool> hitStages, bool anyCrop, bool hitPlants, bool fellTrees)
     {
-        if (string.IsNullOrEmpty(harvested) || string.IsNullOrEmpty(candidate) || !hitStages.TryGetValue(candidate, out bool tree) || tree && !fellTrees)
+        if (string.IsNullOrEmpty(harvested) || string.IsNullOrEmpty(candidate) || !hitStages.TryGetValue(candidate, out bool tree) || (tree ? !fellTrees : !hitPlants))
         {
             return false;
         }
         return anyCrop || string.Equals(harvested, candidate, StringComparison.Ordinal);
     }
+
+    // Inspecting a pickup source requires the spawn service in the current world.
+    internal static TSource? InspectHitSource<TEntity, TSource>(bool ready, TEntity entity, Func<TEntity, TSource?> inspect)
+        where TSource : class => ready ? inspect(entity) : null;
 
     /// <summary>How long a looted wild plant is removed after the game accepted its loot, when its empty state can't be read (ms).</summary>
     public const long WildRemoveAfterAcceptMs = 1_500;

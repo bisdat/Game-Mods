@@ -19,7 +19,7 @@
   "entryAssembly": "PerennialCrops.dll",
   "updates": {
     "provider": "github",
-    "repository": "Fuzen777/Game-Mods",
+    "repository": "bisdat/Game-Mods",
     "tagPattern": "enshrouded/perennial-crops/v{version}",
     "asset": "perennial-crops-{version}.zip",
     "channel": "stable"
