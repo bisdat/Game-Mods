@@ -1360,7 +1360,8 @@ public sealed class StreamlinedLogisticsMod : Mod
     private IDisposable? _countItemRequests;
 
     /// <summary>Another mod (Perennial Crops' Seedling Warning) asks how many of some items the linked chests hold: payload
-    /// "id;item,item,...;player", answered with count-item-result "id;count,count,..." in the same order (all 0 when nothing can be counted).
+    /// "id;item,item,...;player", answered with count-item-result "id;count,count,...;chest,chest,..." in the same order (all 0 when nothing can be
+    /// counted), the third part the linked chests counted.
     /// Only in a world this game hosts.</summary>
     private void OnCountItemRequest(ImcMessage message)
     {
@@ -1371,6 +1372,7 @@ public sealed class StreamlinedLogisticsMod : Mod
         }
         string[] asked = parts[1].Split(',');
         var counts = new int[asked.Length];
+        var counted = new List<uint>();
         if (Client.IsHosting && Items.Available)
         {
             LoadStateOnce();
@@ -1389,6 +1391,7 @@ public sealed class StreamlinedLogisticsMod : Mod
                 {
                     continue;
                 }
+                counted.Add(chest);
                 for (int i = 0; i < items.Length; i++)
                 {
                     if (items[i] is ItemId id)
@@ -1398,7 +1401,10 @@ public sealed class StreamlinedLogisticsMod : Mod
                 }
             }
         }
-        Mods.Send(message.Sender, CountItemResultMethod, parts[0] + ";" + string.Join(",", Array.ConvertAll(counts, n => n.ToString(CultureInfo.InvariantCulture))));
+        // Since 1.6.0 a third part lists the linked chests counted ("id;counts;chest,chest,..."), so the asking mod can leave out the ones it counts
+        // itself (Perennial Crops: a chest both linked and in the base's storage). A mod that reads only two parts ignores it.
+        Mods.Send(message.Sender, CountItemResultMethod, parts[0] + ";" + string.Join(",", Array.ConvertAll(counts, n => n.ToString(CultureInfo.InvariantCulture)))
+            + ";" + string.Join(",", counted));
     }
 
     /// <summary>Another mod (Perennial Crops' Auto Replant) asks for items from the linked chests: payload "id;item;count;player", answered with
@@ -1545,8 +1551,13 @@ public sealed class StreamlinedLogisticsMod : Mod
             try
             {
                 var sourceOptions = new CraftSourceOptions { Fills = options.Fills, Building = options.Building, Locks = options.Locks };
-                // Older supported Kiln builds have no Respec property. Enable it whenever the installed API provides it.
-                typeof(CraftSourceOptions).GetProperty(nameof(CraftSourceOptions.Respec))?.SetValue(sourceOptions, true);
+                // Older supported Kiln builds lack these properties. Enable each one whenever the installed API provides it:
+                // Respec (dev.31.18) for skill resets, Gems (dev.32.30, kiln#210) for the Gem Forge's essence, Altar (dev.32.30, kiln#211)
+                // for the Flame Altar's own upgrade.
+                foreach (string optIn in CraftSourceOptIns)
+                {
+                    typeof(CraftSourceOptions).GetProperty(optIn)?.SetValue(sourceOptions, true);
+                }
                 _craftSources[chest] = Crafting.AddSource(player, new EntityId(chest), sourceOptions);
                 added++;
             }
@@ -1564,9 +1575,15 @@ public sealed class StreamlinedLogisticsMod : Mod
         }
         if (added > 0 || gone.Count > 0)
         {
-            Log.Info($"craft from linked chests: {_craftSources.Count} linked chest(s) lend to player {player.Value}'s crafting ({added} added, {gone.Count} removed; fills {options.Fills}, building {options.Building}, locks {options.Locks})");
+            Log.Info($"craft from linked chests: {_craftSources.Count} linked chest(s) lend to player {player.Value}'s crafting ({added} added, {gone.Count} removed; fills {options.Fills}, building {options.Building}, locks {options.Locks}; also {CraftSourceOptInsHere()})");
         }
     }
+
+    private static readonly string[] CraftSourceOptIns = { "Respec", "Gems", "Altar" };
+
+    // Which of CraftSourceOptIns the installed Kiln knows, for the log.
+    private static string CraftSourceOptInsHere() =>
+        string.Join(", ", Array.ConvertAll(Array.FindAll(CraftSourceOptIns, name => typeof(CraftSourceOptions).GetProperty(name) != null), name => name.ToLowerInvariant()));
 
     private void DropCraftSources()
     {
@@ -3287,9 +3304,9 @@ public sealed class StreamlinedLogisticsMod : Mod
         SettingSlider(ui, "linkRadiusMeters", "Link Radius (m)", settings.LinkRadiusMeters, ChestRules.MinLinkRadiusMeters, ChestRules.MaxLinkRadiusMeters,
             "How far from your character Link Nearby Chests reaches.");
         SettingToggle(ui, "showLinkedGemsInGemForge", "Show Linked Gems in Gem Forge", settings.ShowLinkedGemsInGemForge,
-            "Use loose gems from linked chests at the Gem Forge. Your backpack pays the cost and receives recycled essence.");
+            "Use loose gems from linked chests at the Gem Forge. Recycled essence goes to your backpack. With Craft From Linked Chests,\nlinked essence also pays for inserting and upgrading (Kiln 0.2.0-dev.32.30 or newer).");
         SettingToggle(ui, "craftFromLinkedChests", "Craft From Linked Chests", settings.CraftFromLinkedChests,
-            "Crafting at a station, an NPC or from your inventory uses what your linked chests hold, in any base,\nafter your backpack and the base's own chests. The tinting screen offers their dyes too. Skill resets and unlearning skills can use linked runes.");
+            "Crafting at a station, an NPC or from your inventory uses what your linked chests hold, in any base,\nafter your backpack and the base's own chests. The tinting screen offers their dyes too. Skill resets and unlearning skills can use linked runes.\nWith Kiln 0.2.0-dev.32.30 or newer, the Gem Forge's essence and the Flame Altar's upgrade too.");
         SettingToggle(ui, "fillStationsFromLinkedChests", "Fill Stations From Linked Chests", settings.FillStationsFromLinkedChests,
             "A production station's +1 and +10 also take from your linked chests, in any base,\nwhat your backpack and the base's own chests can't cover. Needs Craft From Linked Chests.");
         SettingToggle(ui, "craftFromStationOutputs", "Craft From Station Outputs", settings.CraftFromStationOutputs,

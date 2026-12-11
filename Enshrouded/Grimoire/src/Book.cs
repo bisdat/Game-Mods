@@ -109,6 +109,12 @@ internal sealed class Book : IDisposable
         // still in that cell (not equipped from the storage again until the player picks it).
         public SlotId? ZeroSlotCell;
         public uint Dropped;
+        // Zero Backpack Slots, 1.5.0: the item selected in ZeroSlotCell, and the item the game's slot last reported (Kiln.Players' poll;
+        // SlotKnown false until the first report). Kiln's CaptureSet doesn't name a storage cell selected in place for a plain stack (only
+        // eternal items carry an IsEquipped mark), so Equipped() found "no stack" for non-eternal arrows and Settle re-equipped another.
+        public uint ZeroSlotItem;
+        public uint SlotNow;
+        public bool SlotKnown;
         // Storage Held notice (1.4.2): the held count last logged (-1: none yet), and whether an unpaired restore was logged.
         public int Held = -1;
         public bool UnpairedLogged;
@@ -258,6 +264,12 @@ internal sealed class Book : IDisposable
         }
         Log.Info($"{Tag}: slot of {e.Player.Name}: {e.Before} -> {e.Now}{(_busy ? " (during a step)" : "")}");
         uint before = e.Before.Id;
+        lock (_stepsGate)
+        {
+            PlayerState slot = StateOfLocked(player);
+            slot.SlotNow = e.Now.IsNone ? 0 : e.Now.Id;
+            slot.SlotKnown = true;
+        }
         if (e.Now.IsNone && before != 0)
         {
             uint[] shownBefore;
@@ -792,9 +804,10 @@ internal sealed class Book : IDisposable
         Order(player).Items.Contains(item) || Stored(player, storage).Any(s => s.Stack.Item.Value == item);
 
     // Zero Backpack Slots (experimental, 1.2.6, off by default) ---------------------------------------------------------------
-    // Kiln's dev (GitHub issue 139): with nothing equipped, Items.Equip from a storage cell selects the stack where it lies, in the
-    // storage, and the game's debit reads the selected cell directly (Kiln docs/re/player-storage.md R4). Not yet seen in a real game:
-    // casting from it, using it up, cycling, and the choice after a reload. Every step is a plain move or equip, as in the classic way.
+    // Since 1.5.0 the storage equips use EquipOptions.InPlace (Kiln 0.2.0-dev.32.30, kiln#186): Kiln selects the stack where it lies in
+    // the storage (the game's SelectEquipment, no stack moved, zero backpack cells), and Items.Unequip clears such a selection in place.
+    // Only offered when Items.InPlaceEquipsAvailable (GrimoireMod.KilnSelectsInStorage). Not yet seen in a real game: casting or firing
+    // from it, using it up, cycling, the client HUD's highlight, and the choice after a reload.
 
     private bool ZeroSlot(EntityId player) => _zeroSlot(player);
 
@@ -820,7 +833,7 @@ internal sealed class Book : IDisposable
                 Log.Info($"{Tag} ({why}) zero-slot: {name} is no longer in the grimoire");
                 return;
             }
-            EquipResult swapped = await Items.Equip(player, stored.Stack.Slot, _kind.Slot, EquipOptions.None, stored.Stack.ItemEntity);
+            EquipResult swapped = await Items.Equip(player, stored.Stack.Slot, _kind.Slot, EquipOptions.InPlace, stored.Stack.ItemEntity);
             EquippedStack? now = Equipped(player, storage);
             Log.Info($"{Tag} ({why}) zero-slot: {name} x{stored.Stack.Count} in slot {stored.Index} swapped with {ItemName(equipped.Stack.Item)} in the storage -> {swapped}; now in {Where(now)}");
             AfterZeroSlotEquip(player, item, name, swapped, now);
@@ -858,7 +871,7 @@ internal sealed class Book : IDisposable
             Log.Info($"{Tag} ({why}) zero-slot: {name} is not in the grimoire");
             return;
         }
-        EquipResult on = await Items.Equip(player, stored.Stack.Slot, _kind.Slot, EquipOptions.None, stored.Stack.ItemEntity);
+        EquipResult on = await Items.Equip(player, stored.Stack.Slot, _kind.Slot, EquipOptions.InPlace, stored.Stack.ItemEntity);
         EquippedStack? now = Equipped(player, storage);
         Log.Info($"{Tag} ({why}) zero-slot: {name} x{stored.Stack.Count} in slot {stored.Index} ({stored.Stack.Slot}) equipped from the storage -> {on}; now in {Where(now)}");
         AfterZeroSlotEquip(player, item, name, on, now);
@@ -869,6 +882,20 @@ internal sealed class Book : IDisposable
         if (!result.Ok)
         {
             Toast(player, $"Grimoire: {name} Not Equipped ({result.Reason})", ToastKind.Error, 4);
+            return;
+        }
+        if (now == null && result.To is { } selectedCell)
+        {
+            // A plain stack selected in place: Kiln reports its cell (From == To), which nothing else names. Kept so Equipped() finds it.
+            lock (_stepsGate)
+            {
+                PlayerState state = StateOfLocked(player);
+                state.ZeroSlotCell = selectedCell;
+                state.ZeroSlotItem = item;
+                state.SlotNow = item; // Kiln's equipment poll confirms it a few steps later
+            }
+            Remembered(player).Item = item;
+            Log.Info($"{Tag} zero-slot: {name} selected in place in storage cell {selectedCell}");
             return;
         }
         if (now == null || now.Stack.Item.Value != item)
@@ -883,7 +910,9 @@ internal sealed class Book : IDisposable
         }
         lock (_stepsGate)
         {
-            StateOfLocked(player).ZeroSlotCell = now.Stack.Slot;
+            PlayerState state = StateOfLocked(player);
+            state.ZeroSlotCell = now.Stack.Slot;
+            state.ZeroSlotItem = item;
         }
         Remembered(player).Item = item;
     }
@@ -1493,6 +1522,26 @@ internal sealed class Book : IDisposable
         if (contents?.Slots.FirstOrDefault(s => !s.IsEmpty && s.IsEquipped) is { } markedKept)
         {
             return new EquippedStack(markedKept, true);
+        }
+        // A plain stack selected in place in the storage (Zero Backpack Slots): neither the capture nor a mark names it. It is the cell
+        // Grimoire selected, while it still holds that item and the game's slot holds that item too (or hasn't reported yet).
+        if (contents != null && ZeroSlot(player))
+        {
+            SlotId? cell;
+            uint selected;
+            bool held;
+            lock (_stepsGate)
+            {
+                PlayerState state = StateOfLocked(player);
+                cell = state.ZeroSlotCell;
+                selected = state.ZeroSlotItem;
+                held = !state.SlotKnown || state.SlotNow == selected;
+            }
+            if (cell is { } at && selected != 0 && held
+                && contents.Slots.FirstOrDefault(s => !s.IsEmpty && s.Slot == at && s.Item.Value == selected) is { } selectedKept)
+            {
+                return new EquippedStack(selectedKept, true);
+            }
         }
         return null;
     }

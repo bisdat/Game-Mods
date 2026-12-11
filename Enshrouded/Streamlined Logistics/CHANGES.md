@@ -7,6 +7,12 @@ How it works: the screen is a Kiln screen (`Ui.Screen`) drawn in the player's ga
 `Scripts\Build.ps1` runs the tests (`tests\ChestRulesTests`), builds against Kiln's assemblies in `<game>\kiln\host` and puts the mod in `dist\streamlined-logistics`; `-Install` also packs it as `Dist\Install\<Mod Name> <version>.zip` for the Kiln Launcher (`My Mods\Scripts\InstallZip.ps1`).
 
 
+## 1.6.0
+
+- **Gem Forge essence and Flame Altar upgrades from linked chests** (Kiln 0.2.0-dev.32.30, kiln#210 / kiln#211, our reports r43 / r44; asked by Fuzen 11 Dec 2026). `SyncCraftSources` now also sets `CraftSourceOptions.Gems` and `.Altar` (by reflection, like `Respec`, so older Kiln still loads it and just skips them). Only with Craft From Linked Chests on, since the options live on the craft sources. The log line lists the opt-ins the installed Kiln knows. Fuzen's test 11 Dec 2026 (Kiln 32.34): Gem Forge essence and Flame Altar upgrade both pay from linked chests.
+- **count-item names the chests it counted** (Fuzen 11 Dec 2026, Perennial Crops' toast showed 1,864 Corn Seedlings left for 932: chest 1252 is both linked and in the base's storage, and PC added both counts). The answer gets a third part, the linked chests read: `id;count,count,...;chest,chest,...`. Perennial Crops 1.5.0 leaves those out of its base storage count; an older PC reads two parts and ignores it. `take-item` is unchanged.
+- **Nexus package of 1.5.11** (asked 11 Dec 2026): no code change; only the version moved. `Changelog.mdbbcode` covers 1.5.1 to 1.5.11, everything since the last upload, as the end result only: patches that changed or fixed another unreleased patch are folded into the change they fixed (asked 11 Dec 2026). Not uploaded or released yet: still to be tested.
+
 ## 1.5.11 (not uploaded)
 
 - **Kept search opens selected** (Fuzen's report on 1.5.10: typing "ancient" after reopening gave "ncient", the inserted "a" being selected). Cause: ImGui's InputText selects all when activated by code (nav/tabbing) unless it recycles its state, i.e. the same id and the text its last edit left; with TryToPreserveState it then keeps the cursor. 1.5.10 changed the text before focusing, so it selected the new letter. Now the box gets a fresh id (`##items-search-N`) at each opening with a kept term and the keyboard on open: the term opens selected, as Fuzen first asked; typing replaces it natively, Backspace clears it. The 1.5.10 clear-on-first-key code is gone.
