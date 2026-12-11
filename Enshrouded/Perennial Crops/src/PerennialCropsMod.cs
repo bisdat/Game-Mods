@@ -30,8 +30,6 @@ public sealed partial class PerennialCropsMod : Mod
     // The answer to a sent request comes within a few steps; a crop without one (gone meanwhile) may be queued again after this.
     private const long QueuedForgetMilliseconds = 10_000;
     private const string TooManyPending = "Gameplay.Inject: too many pending requests";
-    // Harvesting hits sent per step: a big area of trees falls over a few steps instead of all at once.
-    private const int HitsPerStep = 8;
     // Decision lines logged per world at Info; the rest go to Debug.
     private const int WildInfoLines = 40;
     // Wild plants' verb: how often the area around each player is looked at, how far (half a side, m), and how many writes per look.
@@ -62,7 +60,7 @@ public sealed partial class PerennialCropsMod : Mod
     private bool _hitMissingLogged;
     // Entities our own hits landed on, and harvested plants that already set off an area harvest: their drops set off nothing more.
     private readonly Dictionary<uint, long> _hitAt = new Dictionary<uint, long>();
-    private readonly Queue<(EntityId Player, EntityId Plant)> _hitPending = new Queue<(EntityId, EntityId)>();
+    private readonly PendingHits _hitPending = new();
     private int _hitLines;
     private int _hitFailLines;
     private HashSet<string> _madeStages = new HashSet<string>(StringComparer.Ordinal);
@@ -475,7 +473,7 @@ public sealed partial class PerennialCropsMod : Mod
     private void OnTick(in TickInfo _)
     {
         SendPending();
-        SendHits();
+        _hitPending.DispatchStep(SendHit);
         StepWildWatch();
         ScanWildVerbs();
         StepReplant();
@@ -947,17 +945,17 @@ public sealed partial class PerennialCropsMod : Mod
         {
             return;
         }
-        EntityInfo? source = Spawn.Inspect(e.Source);
+        EntityInfo? source = HarvestRules.InspectHitSource(HitReady(), e.Source, Spawn.Inspect);
         if (source?.TemplateName == null || !_hitStages.TryGetValue(source.TemplateName, out bool tree) || (tree ? !settings.FellTrees : !settings.HitPlants)
-            || !Players.IsPlayer(e.Receiver) || !HitReady())
+            || !Players.IsPlayer(e.Receiver))
         {
             return;
         }
         _hitAt[e.Source.Value] = now;
-        QueueHitsAround(e.Receiver, e.Source, source, settings, now);
+        QueueHitsAround(e.Receiver, e.Source, source, settings);
     }
 
-    private void QueueHitsAround(EntityId player, EntityId harvested, EntityInfo harvestedInfo, HarvestSettings settings, long now)
+    private void QueueHitsAround(EntityId player, EntityId harvested, EntityInfo harvestedInfo, HarvestSettings settings)
     {
         double areaMeters = HarvestRules.AreaMeters(settings.AreaSizeMeters);
         WorldPosition center = harvestedInfo.Position;
@@ -967,7 +965,7 @@ public sealed partial class PerennialCropsMod : Mod
         {
             return;
         }
-        var plants = new List<(EntityId Root, string Stage)>();
+        var plants = new List<(EntityId Root, EntityId Target)>();
         bool planted = false;
         foreach (EntityId candidate in found.Entities)
         {
@@ -989,9 +987,9 @@ public sealed partial class PerennialCropsMod : Mod
             }
             // Only the ripe stage: an earlier one gives fewer drops (a young tree, a small Aloe).
             if (target.TemplateName == stage && !_hitAt.ContainsKey(target.Target.Value)
-                && HarvestRules.TakesHit(harvestedInfo.TemplateName, stage, _hitStages, settings.HarvestAnyCrop, settings.FellTrees))
+                && HarvestRules.TakesHit(harvestedInfo.TemplateName, stage, _hitStages, settings.HarvestAnyCrop, settings.HitPlants, settings.FellTrees))
             {
-                plants.Add((candidate, stage));
+                plants.Add((candidate, target.Target));
             }
         }
         if (!planted)
@@ -999,49 +997,47 @@ public sealed partial class PerennialCropsMod : Mod
             // A wild plant of the same kind: area harvest is for planted ones only.
             return;
         }
-        foreach ((EntityId root, string _) in plants)
+        int queued = 0;
+        foreach ((EntityId root, EntityId target) in plants)
         {
-            _hitPending.Enqueue((player, root));
+            if (_hitPending.Enqueue(player.Value, root.Value, target.Value))
+            {
+                queued++;
+            }
         }
         if (_hitLines < MaxDiagnosticLines)
         {
             _hitLines++;
             string which = settings.HarvestAnyCrop ? "ripe planted plant(s)" : "ripe planted plant(s) of the same kind";
-            Log.Info($"player {player.Value} harvested {harvestedInfo.TemplateName}: {plants.Count} more {which} in the {areaMeters:0.#} m square sent for a harvesting hit");
+            Log.Info($"player {player.Value} harvested {harvestedInfo.TemplateName}: {queued} more {which} in the {areaMeters:0.#} m square sent for a harvesting hit");
         }
     }
 
-    private void SendHits()
+    private void SendHit(uint player, uint root)
     {
-        int sent = 0;
-        long now = Environment.TickCount64;
-        while (sent < HitsPerStep && _hitPending.TryDequeue(out (EntityId Player, EntityId Plant) next))
+        HarvestResult result;
+        try
         {
-            HarvestResult result;
-            try
-            {
-                result = Harvesting.Hit(next.Plant, next.Player);
-            }
-            catch (Exception error) when (error is InvalidOperationException || error is KilnUnavailableException)
-            {
-                if (_hitFailLines < MaxDiagnosticLines)
-                {
-                    _hitFailLines++;
-                    Log.Warn($"could not send the harvesting hit on entity {next.Plant.Value}: {error.Message}");
-                }
-                continue;
-            }
-            if (result.Ok)
-            {
-                // Its drops come back as pickups from that plant: they set off nothing more.
-                _hitAt[result.Target.Value] = now;
-                sent++;
-            }
-            else if (_hitFailLines < MaxDiagnosticLines)
+            result = Harvesting.Hit(new EntityId(root), new EntityId(player));
+        }
+        catch (Exception error) when (error is InvalidOperationException || error is KilnUnavailableException)
+        {
+            if (_hitFailLines < MaxDiagnosticLines)
             {
                 _hitFailLines++;
-                Log.Info($"no harvesting hit on {result.DisplayName} ({next.Plant.Value}): {result.Status} {result.Reason}");
+                Log.Warn($"could not send the harvesting hit on entity {root}: {error.Message}");
             }
+            return;
+        }
+        if (result.Ok)
+        {
+            // Its drops come back as pickups from that plant: they set off nothing more.
+            _hitAt[result.Target.Value] = Environment.TickCount64;
+        }
+        else if (_hitFailLines < MaxDiagnosticLines)
+        {
+            _hitFailLines++;
+            Log.Info($"no harvesting hit on {result.DisplayName} ({root}): {result.Status} {result.Reason}");
         }
     }
 
