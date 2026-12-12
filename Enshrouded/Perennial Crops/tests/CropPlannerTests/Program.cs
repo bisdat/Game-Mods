@@ -356,6 +356,16 @@ Check(!AreaPlanner.IsTree("T1_Seedling_Vegetable_Tomato") && !AreaPlanner.IsTree
 Check(AreaPlanner.IsSeedling("T1_Seedling_Vegetable_Tomato") && !AreaPlanner.IsSeedling("Material_T1_Wood_Logs") && !AreaPlanner.IsSeedling(null), "seedling names");
 Check(AreaPlanner.Forward(0) == (0, 1) && AreaPlanner.Forward(80) == (1, 0) && AreaPlanner.Forward(200) == (0, -1) && AreaPlanner.Forward(-60) == (-1, 0), "headings snap to 90 degrees");
 Check(AreaPlanner.ClampSpacing(1.1) == 1.0 && AreaPlanner.ClampSpacing(0) == 0.5 && AreaPlanner.ClampSpacing(50) == 10, "spacing in 0.25 steps, 0.5 to 10 m");
+Check(AreaPlanner.EffectiveSpacing(0.5, false) == 0.75 && AreaPlanner.EffectiveSpacing(0.5, true) == 0.5 && AreaPlanner.EffectiveSpacing(1.0, false) == 1.0,
+    "spacing below 0.75 m only with Allow Closer Than Vanilla");
+var betweenRows = new FakeWorld(_ => 50, _ => 41u, new Point3(99.75, 50, 200.25), new Point3(99.75, 50, 201.25), new Point3(100.75, 50, 200.25), new Point3(100.75, 50, 201.25));
+PlantingPlan squeezed = AreaPlanner.Plan(new Point3(100.3, 50, 200.3), new PlantingPattern(PlantingMode.Row, 3, 3, 3, 25, 0.5, true, false), new PlantingContext(0, null, null, null), betweenRows);
+Check(squeezed.HandOccupied && squeezed.ToPlant.All(s => betweenRows.CropsNear(s.Position, 0.74).Count == 0) && squeezed.Spots.Take(1).All(s => s.State == SpotState.Occupied),
+    $"a row 0.5 m from crops on each side: the planted spot and the spots beside crops are taken, as the game refuses them (got {string.Join(", ", squeezed.Spots.Select(s => s.State))})");
+PlantingPlan closer = AreaPlanner.Plan(new Point3(100.3, 50, 200.3), new PlantingPattern(PlantingMode.Row, 3, 3, 3, 25, 0.5, true, false) { AllowCloserThanVanilla = true },
+    new PlantingContext(0, null, null, null), betweenRows);
+Check(!closer.HandOccupied && closer.HandState == SpotState.Plant && closer.ToPlant.Count() == 2 && Math.Abs(closer.Spacing - 0.5) < 1e-9,
+    $"Allow Closer Than Vanilla: a row 0.5 m from crops on each side is planted at 0.5 m (got {string.Join(", ", closer.Spots.Select(s => s.State))})");
 
 // Spots stand on the world's voxel grid (0.5 m voxels): an aimed point off a voxel's centre plants at the centre.
 var hand = new Point3(100.25, 50, 200.25);
@@ -400,6 +410,27 @@ PlantingPlan onCrop = AreaPlanner.Plan(new Point3(100.3, 50, 200.2), pattern, op
 Check(onCrop.HandOccupied && onCrop.ToPlant.Count() == 6 && onCrop.Spots.Count(s => s.State == SpotState.Short) == 2,
     "aimed at a planted crop: the planted spot is taken, every seedling goes around it");
 Check(!grid.HandOccupied, "a free planted spot is not taken");
+var firstRow = new FakeWorld(_ => 50, _ => 41u, new Point3(100.25, 50, 200.25), new Point3(100.25, 50, 201.25), new Point3(100.25, 50, 202.25));
+PlantingPlan nextRow = AreaPlanner.Plan(new Point3(101.3, 50, 200.2), pattern with { Mode = PlantingMode.Row, RowLength = 5 }, open, firstRow);
+Check(nextRow.Snapped && nextRow.HandState == SpotState.Plant && !nextRow.HandOccupied && Math.Abs(nextRow.Hand.X - 101.25) < 1e-9,
+    $"a second row 1 m from the first, crop spacing 1 m: the snapped spot is plantable (got {nextRow.HandState} at {nextRow.Hand})");
+Check(nextRow.ToPlant.Count() == 4, $"a second row 1 m from the first: the whole row is planted (got {string.Join(", ", nextRow.Spots.Select(s => s.State))})");
+Check(onCrop.HandState == SpotState.Occupied, "the planted spot on a crop judges occupied");
+Check(AreaPlanner.Plan(hand, pattern, open with { AllowedSoil = new uint[] { 41 } }, new FakeWorld(_ => 50, _ => 3u)).HandState == SpotState.WrongSoil,
+    "the planted spot on soil the seedling doesn't take judges wrong soil");
+
+var twoFields = new FakeWorld(_ => 50, p => p.Z > 203.0 && p.Z < 205.0 ? 3u : 41u);
+var longRow = pattern with { Mode = PlantingMode.Row, RowLength = 10 };
+PlantingPlan acrossRock = AreaPlanner.Plan(hand, longRow, open, twoFields);
+Check(acrossRock.ToPlant.Count() == 7, $"stop at other terrain off: a row plants both fields across the rock (got {acrossRock.ToPlant.Count()})");
+PlantingPlan stopped = AreaPlanner.Plan(hand, longRow with { StopAtOtherTerrain = true }, open, twoFields);
+Check(stopped.ToPlant.Count() == 2 && stopped.Spots.Count == 3 && stopped.Spots.Last().State == SpotState.WrongSoil,
+    $"stop at other terrain: the row stops at the rock, which shows as the edge (got {string.Join(", ", stopped.Spots.Select(s => s.State))})");
+PlantingPlan stoppedGrid = AreaPlanner.Plan(hand, pattern with { GridWidth = 3, GridLength = 11, StopAtOtherTerrain = true }, open, twoFields);
+Check(stoppedGrid.ToPlant.All(s => s.Position.Z < 203.0) && stoppedGrid.Spots.All(s => s.Position.Z < 205.0),
+    "stop at other terrain: a grid keeps only the field aimed at, the rock row as its edge");
+Check(AreaPlanner.PatternSteps(pattern with { Mode = PlantingMode.Row, RowLength = 50 }).Count == 49
+    && AreaPlanner.PatternSteps(pattern with { GridWidth = 50, GridLength = 50 }).Count == 2499, "rows and grids go up to 50");
 
 var plot = new FakeWorld(_ => 50, p => p.X >= 97.9 && p.X <= 103.5 && p.Z >= 198.9 && p.Z <= 201.5 ? 41u : 3u);
 PlantingPlan fill = AreaPlanner.Plan(hand, pattern with { Mode = PlantingMode.FillPlot }, open, plot);
@@ -407,6 +438,9 @@ Check(fill.ToPlant.Count() == 17, $"fill plot: the 6 x 3 bed less the planted sp
 PlantingPlan capped = AreaPlanner.Plan(hand, pattern with { Mode = PlantingMode.FillPlot, MaxPlants = 5 }, open, plot);
 Check(capped.ToPlant.Count() == 5 && capped.Spots.Count(s => s.State == SpotState.Capped) == 12, "fill plot plants Max Plants, the rest of the plot shows as capped");
 Check(!AreaPlanner.Plan(hand, pattern with { Mode = PlantingMode.FillPlot }, open, UnknownWorld.Instance).Spots.Any(), "fill plot needs the world");
+var bigField = new FakeWorld(_ => 50, p => Math.Abs(p.X - 100.25) < 15 && Math.Abs(p.Z - 200.25) < 15 ? 41u : 3u);
+PlantingPlan big = AreaPlanner.Plan(hand, pattern with { Mode = PlantingMode.FillPlot, MaxPlants = 500 }, open, bigField);
+Check(big.ToPlant.Count() == 500 && big.Spots.Count(s => s.State == SpotState.Capped) > 0, $"fill plot plants up to 500 (got {big.ToPlant.Count()})");
 Check(AreaPlanner.Plan(hand, pattern, open, UnknownWorld.Instance).ToPlant.Count() == 8, "without the world: the pattern as asked");
 
 // A 12 x 8 m bed with a 1 m stone border at the same height, grass around: Fill Plot takes the whole bed, corners included, and nothing of the

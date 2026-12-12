@@ -274,3 +274,76 @@ Fuzen 11 Dec 2026: does it work on a dedicated server? Two client-side gaps, fix
 - **Banana seedlings in the hotbar** (Fuzen: gathering bananas puts seedlings in the hotbar a few seconds later): ours. With Crops Regrow off, `Seedlings` mapped every growth root to its seedling, game perennials included; Auto Replant took a seedling from the linked chest at each banana loot, the ripe stage stayed (it refills), and after 10 s the watch gave the seedling back to the player's backpack. Now `Seedlings` holds only roots whose ripe stage is destroyed when looted (the 39 left one-shot and the artichoke, 40), so bananas, the other game perennials and felled trees are never paid for. A seedling given back now goes back to the base storage container it came from; one from a linked chest still comes back to the backpack (SL takes no deposit for another mod).
 - Tests: 40 replant seedlings, none for the banana or a tree, the artichoke kept; count-item's ids, the base count without the linked chests, an older SL.
 - **Toast timing and Debug Mode** (Fuzen: the toast shows 1-2 s after the harvest; keep the count log behind a debug toggle). The delay was the toast's own 1 s gathering window (an area harvest's replants come over a few steps), plus the wait for SL's count (it answers within a step; 1 s at most). Now the window is 250 ms and the SL wait 500 ms at most: the toast shows about a quarter second after the last replant (each replant itself ~125 ms after the harvest, kiln.log) or the Area Planting batch. "Left" is still recounted at that point, since SL's answer is that quick. The count lines (`found before ...` at each Area Planting payment, the per-source line of each toast) are written only with the new server setting **Debug Mode** (`debugMode`, off), in a Debug section at the end of the window's left column.
+
+---
+
+## 1.5.1 (not uploaded)
+
+A player on 1.5.0 (12 Dec 2026): with Auto Replant on, auto-replanted and area-harvested crops never use a seedling (backpack, or a Seedbed that isn't base storage), no Seedling Toast, no Seedling Warning; Area Planting does use them. Fuzen asked for logging rather than a guess.
+
+- **Reading of the code**: every one of those symptoms is what Crops Regrow on looks like (its default): the plan then lists no seedling (`Seedlings` is filled only with Crops Regrow off), so Auto Replant, the toasts and the warning never run, and the crops regrow in place, which reads as a replant. Not confirmed: a Crops Regrow off start would have logged `auto replant can run: N crops have a seedling`.
+- **Logs** (Info for the first 80 lines of a world, then Debug; not behind Debug Mode, so a player's kiln.log has them): at load, why Auto Replant can't run when the plan has no seedling (Crops Regrow on at start, or none found); each time the crop watch starts or stops in a hosted world, its state with Auto Replant, both replant sources, Seedling Warning, Crops Regrow at start and the seedling count; at each loot of a planted ripe crop, `replant trace:` lines with why no seedling is used (Crops Regrow on, Auto Replant off, a missing Kiln service, not in the seedling list, already being replanted) or the seedling looked for and the sources in order, then the backpack's count before the take, each take's status (Kiln's `ItemsResult` status, done of requested, message), Streamlined Logistics asked and answered or not loaded, and the base storage's count around the crop. The existing `auto replant:` lines still give the final replant or drop.
+
+## 1.5.2 (not uploaded)
+
+A player on 1.5.0 (12 Dec 2026, Row mode, Crop Spacing 1.00, game snapping on): a second row 1 m from the first was refused with the game's "Terrain material unsuited" on pure farm soil; at spacing 0.50 the same 1 m worked, and every spacing refused rows at or under the spacing; snapping off planted closer.
+
+- **Cause**: Snap To Rows, not the spacing check (the planner's occupied radius is min(0.75 m, 0.75 x spacing), so 1 m passes). Within 1.5 spacings of a planted crop the player's game points Kiln's `BuildCursor` at the snapped spot, and Kiln writes **material 0** into the cursor query's result with a target (client-build-cursor.md, "The hovered material"; `client_build_cursor.cpp` writes `material = 0`). The game's cursor copies it into `cursorInput.hoveredVoxelMaterialId`, and the seedling's `allowedVoxels` check refuses it. So every hand seedling placed through the snapped cursor was refused; the first row worked because no crop was near, and 1.4.11's press fallback found no crop at the spot, so nothing was planted. The preview and the planting already share one plan, so the pips matched what was judged.
+- **Fix**: `PlantAroundMessage` gains `Snapped` (appended, channel still v1: an older game's message reads as not snapped), set when the press used the snapped cursor's target; the host's press passes it straight on. When such a press is refused and no crop stands there, the server plans from that spot with `PlantHand`: `PlantingPlan.HandState` (new) judges the planted spot itself like a pattern spot (ground, soil, a crop on it, `Build.CheckPlacement`, no reach or hand-distance rule); plantable, the spot goes first in the job's spots and is paid and spawned like the others (`HandPlanted` false, so the toast counts it once); else nothing is planted and the reason is logged. The player must stand within 8 m + one spacing of the spot. A press the game did plant (its `BuildEvent`) still wins through `_lastTrigger`.
+- Kiln request (tracker, Unsent): `BuildCursor` should write the voxel material under the target, so the game's own verdict works and the server-side plant becomes a fallback.
+- Tests: a second row 1 m from the first at spacing 1 m (snapped spot plantable, the whole row planted), the planted spot on a crop judges occupied, on soil the seedling doesn't take judges wrong soil.
+- Not seen in game yet.
+
+## 1.5.3 (not uploaded)
+
+Fuzen 12 Dec 2026: longer rows and grids, the linked-chests toggle after the base-storage one, and a way to keep a long row on the field aimed at.
+
+- **Stop at Other Terrain** (`stopAtOtherTerrain`, on, under Same Soil Only; Grid and Row only, Fill Plot already stops there): `PlantingPattern.StopAtOtherTerrain` keeps only the spots reached from the planted spot through 4-way lattice neighbours that are not other terrain (`AreaPlanner.IsOtherTerrain`: WrongSoil, NoGround, TooSteep, OutOfReach; a crop, a refused or a pending spot is crossed), plus the first spot of other terrain met (shown red as the edge). So a 50-spot row over two fields split by rock stops at the rock. `PlantingPrefsMessage` gains it last (channel still v1, an older game's message reads as on).
+- **50 spots**: `MaxSide` 9 -> 50 and `MaxRow` 20 -> 50 (sliders, config ranges, the prefs message's bytes). `MaxDistanceFromHand` 32 -> 64 m, so a 50-spot row at 1 m stays in reach (also Fill Plot's search radius, still capped by its 2,000 visits). A 50 x 50 grid is 2,499 spots: the ground query's budget may need more than the 60 steps a plan waits, after which it plants what it knows.
+- **Settings window**: Plant From Linked Chests moved after Plant From Base Storage. The payment order is unchanged (backpack, linked chests, base storage).
+- Tests: a row across rock with the setting off and on, a grid kept to its field, 50-spot rows and grids.
+- Not seen in game yet. The Nexus page's settings list doesn't mention the new setting or the 50 limits yet.
+
+---
+
+## 1.5.4 (not uploaded)
+
+Fuzen 12 Dec 2026, after turning off the Area Planting pair and seeing Auto Replant still take from a linked chest: two pairs for the same thing are confusing, whoever wants one wants the other. Merged, per player (Fuzen's choice over a server-wide pair).
+
+- **Seedlings section** (the player's own settings, `PlantingSettings`): From Base Storage and From Linked Chests (keys `plantFromBaseStorage`, `plantFromLinkedChests`, unchanged, so Area Planting choices carry over) and Seedling Toasts, moved out of Planting into their own section. Auto Replant and Seedling Warning now read the harvesting player's pair through `PlantingPrefsOf` (the host's own settings, or the `PlantingPrefsMessage` each joined game already sends; defaults, both on, for a player who sent none).
+- **Removed**: `replantFromLinkedChests` and `replantFromBaseStorage` from `HarvestSettings` and the Replanting section.
+- **Migration**: once per game (marker `seedling-sources-merged` in the mod's data folder, since Kiln keeps unknown keys in the file), an old replant key that is false in this game's server config switches the matching Seedlings setting off, logged. A dedicated server's old keys reach nobody: its players' own settings apply.
+- Not seen in game.
+
+## 1.5.5 (not uploaded)
+
+Fuzen 12 Dec 2026 (screenshot, Crop Spacing 0.5): the game's ghost is red ("Not enough free space") between two rows 0.5 m apart, but the preview is green there. Fuzen chose to follow the game's rule rather than plant closer than vanilla.
+
+- **Clearance**: `AreaPlanner.CropClearance` 0.75 m, now `OccupiedRadius` whatever the spacing (was min(0.75, 0.75 x spacing), 0.375 m at 0.5). From the templates: a ripe flax's Interaction sphere is 0.504 m, its seedling stage's 0.25 m, so the game refuses a seedling within about 0.75 m of a crop. Pattern spots and the hand spot (`HandOccupied`, red) within it are taken; a spot exactly 0.75 m away is allowed. Not read per crop: the game's own occupancy test is a collider overlap that Kiln doesn't expose (`Build.CheckPlacement` leaves out "what occupies the spot").
+- **Spacing**: `MinSpacing` 0.5 -> 0.75 (= `CropClearance`), for crops and trees; a saved 0.5 reads as 0.75 (`ClampSpacing`).
+- **Refused press next to a crop** (1.4.11's fallback): the pattern is now planned around the pressed spot (snapped or voxel-centred like the preview) instead of the crop's own position, so a press half a metre from a crop plants what the preview showed. The crop within 0.75 m still has to be there (it is why the game refused).
+- Tests: spacing from 0.75, a row 0.5 m from crops on both sides is taken.
+- Not seen in game yet.
+
+## 1.5.6 (not uploaded)
+
+Fuzen 12 Dec 2026, right after 1.5.5: keep the game's clearance by default, but offer the tighter planting as a setting (option 3 of the choice).
+
+- **Allow Closer Than Vanilla** (`allowCloserThanVanilla`, off, after Tree Spacing): `PlantingPattern.AllowCloserThanVanilla`. On: `AreaPlanner.EffectiveSpacing` takes the setting as is (0.5 m and up again, `MinSpacing` back to 0.5) and `OccupiedRadius` is 1.5.4's min(0.75, 0.75 x spacing). Off: spacing at least `CropClearance` (0.75 m) and clearance 0.75 m, as 1.5.5. The window says "Spacing Below 0.75 m Uses 0.75 m" when a spacing is below it with the setting off. `PlantingPrefsMessage` gains it last (an older game's message reads as off).
+- **The refused seedling**: with the setting on, a press the game refuses next to a crop (within 0.75 m) is planned with `PlantHand`, so the server plants that seedling itself when our looser rule finds the spot free, as 1.5.2 does at the Snap To Rows spot. `PlantHand` no longer cancels everything when the spot is taken by a crop: the pattern is planted around it (a spot of other terrain still plants nothing).
+- Tests: `EffectiveSpacing`, a row 0.5 m from crops on both sides planted at 0.5 m with the setting on.
+- Not seen in game yet.
+
+## 1.5.7 (not uploaded)
+
+Fuzen 12 Dec 2026: Max Plants up to 500.
+
+- `MaxPlantsLimit` 100 -> 500 (slider, config range). `PlantingPrefsMessage.MaxPlants` is a byte on the wire, so 1.5.7 appends `MaxPlantsWide` (UInt32, the full value; the byte still carries up to 255 for an older server); `MaxPlantsValue` reads the wide one when present (channel still v1).
+- Fill Plot's search: `MaxFillVisits` 2,000 -> 4,000 lattice points (500 plants plus up to 200 shown as capped, with their edges). Reach is still 64 m from the planted spot.
+- Cost: the server's ground query has a per-step budget, and a plan waits at most 60 steps for its answers (then plants what it knows), so a 500-spot plot may come out short on its first press; pressing again plants the rest. Spawning is 25 per step (500 in 20 steps). With linked chests, each seedling past the backpack is one Streamlined Logistics request.
+- Tests: Fill Plot plants 500 on a 30 x 30 m field.
+- Not seen in game yet.
+
+## 1.6.0
+
+- **Nexus package of 1.5.7** (asked 12 Dec 2026): no code change; only the version moved. `kiln.mod.json`'s changelog and `Changelog.mdbbcode` replace the entries of 1.5.1 to 1.5.7 with one 1.6.0 entry, as the end result only: 1.5.5's 0.75 m spacing floor and 1.5.6's setting read as one change, 1.5.3's move of Plant From Linked Chests is gone with 1.5.4's single Seedlings pair, and the 50 and 500 limits share a line. Not uploaded or released yet: still to be tested.

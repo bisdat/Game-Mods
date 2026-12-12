@@ -63,6 +63,11 @@ public sealed partial class PerennialCropsMod
     private sealed record RipeCrop(EntityId Root, string Template, WorldPosition Position, float Yaw);
     private int _replantLines;
     private int _replanted;
+    // Diagnostics of the replant path (1.5.1): each loot of a planted ripe crop and each seedling payment step, Info for the first lines of a world.
+    private const int TraceInfoLines = 80;
+    private int _traceLines;
+    // The crop watch's last state as logged ("on", or why it is off), so a change is logged once.
+    private string? _cropWatchState;
 
     private sealed class ReplantWatch
     {
@@ -144,6 +149,9 @@ public sealed partial class PerennialCropsMod
         _countItemResult = Context.Messages.On(CountItemResultMethod, OnCountItemResult);
         if (_seedlings.Count == 0)
         {
+            Log.Info(_bootCrops?.CropsRegrow != false
+                ? "auto replant can't run: Crops Regrow was on when the game started, so harvested crops regrow and no seedling is used"
+                : "auto replant can't run: the crop plan lists no crop with a seedling (Crops Regrow was off when the game started)");
             return;
         }
         Log.Info($"auto replant can run: {_seedlings.Count} crops have a seedling (Crops Regrow off)");
@@ -170,6 +178,18 @@ public sealed partial class PerennialCropsMod
     {
         bool wanted = _seedlings.Count > 0 && _harvest?.Value.AutoReplant == true && Lifecycle.IsServerRunning && Capabilities.Is(CropsCapability)
             && !_cropWatchFailed;
+        if (Lifecycle.IsServerRunning)
+        {
+            string state = wanted ? "on" : CropWatchOffReason();
+            if (state != _cropWatchState)
+            {
+                _cropWatchState = state;
+                HarvestSettings? s = _harvest?.Value;
+                Log.Info($"auto replant crop watch: {state}; Auto Replant {OnOff(s?.AutoReplant)}, seedling sources per player (Seedlings), "
+                    + $"Seedling Warning {OnOff(s?.SeedlingWarning)}; Crops Regrow at start "
+                    + $"{OnOff(_bootCrops?.CropsRegrow)}, {_seedlings.Count} crops with a seedling");
+            }
+        }
         if (!wanted)
         {
             if (_cropWatch != null)
@@ -190,6 +210,37 @@ public sealed partial class PerennialCropsMod
         {
             _cropWatchFailed = true;
             Log.Warn($"auto replant can't follow crops here: {error.Message}");
+        }
+    }
+
+    private string CropWatchOffReason()
+    {
+        if (_seedlings.Count == 0)
+        {
+            return "off (no crop with a seedling: Crops Regrow was on at start)";
+        }
+        if (_harvest?.Value.AutoReplant != true)
+        {
+            return "off (Auto Replant is off)";
+        }
+        if (!Capabilities.Is(CropsCapability))
+        {
+            return $"off (Kiln's {CropsCapability} is not available)";
+        }
+        return _cropWatchFailed ? "off (Kiln's crop events failed)" : "off";
+    }
+
+    private static string OnOff(bool? value) => value == null ? "unknown" : value.Value ? "on" : "off";
+
+    private void Trace(string line)
+    {
+        if (_traceLines++ < TraceInfoLines)
+        {
+            Log.Info("replant trace: " + line);
+        }
+        else
+        {
+            Log.Debug("replant trace: " + line);
         }
     }
 
@@ -226,6 +277,8 @@ public sealed partial class PerennialCropsMod
         _reinjected.Clear();
         _replantLines = 0;
         _replanted = 0;
+        _traceLines = 0;
+        _cropWatchState = null;
         _protectLines = 0;
         _warnLines = 0;
     }
@@ -324,13 +377,14 @@ public sealed partial class PerennialCropsMod
 
         InventoryContents? bag = Items.Read(e.Guest);
         var needs = new List<SeedlingNeed>();
+        PlantingPrefsMessage sources = PlantingPrefsOf(e.Guest);
         foreach (KeyValuePair<string, int> entry in needed)
         {
             ItemInfo? item = Items.Lookup(entry.Key);
             if (item != null)
             {
-                // Replant From Base Storage: what the crop's base holds counts too.
-                List<(EntityId Chest, int Count)> baseStock = settings.ReplantFromBaseStorage ? BaseStockAt(e.Guest, ripe.Position, item.Id) : new();
+                // From Base Storage: what the crop's base holds counts too.
+                List<(EntityId Chest, int Count)> baseStock = sources.FromBaseStorage ? BaseStockAt(e.Guest, ripe.Position, item.Id) : new();
                 needs.Add(new SeedlingNeed(item, entry.Value, (bag?.Count(item.Id) ?? 0) + Total(baseStock), baseStock));
             }
         }
@@ -338,7 +392,7 @@ public sealed partial class PerennialCropsMod
         {
             return false;
         }
-        if (settings.ReplantFromLinkedChests)
+        if (sources.FromLinkedChests)
         {
             string id = Guid.NewGuid().ToString("N");
             string items = string.Join(",", needs.Select(need => need.Item.Id.Value.ToString(CultureInfo.InvariantCulture)));
@@ -475,12 +529,28 @@ public sealed partial class PerennialCropsMod
     private void WatchReplant(EntityId host, EntityId player)
     {
         HarvestSettings? settings = _harvest?.Value;
-        if (_seedlings.Count == 0 || settings == null || !settings.AutoReplant || host.Value == 0 || player.Value == 0
-            || !Capabilities.Is(CropsCapability) || !Capabilities.Is("kiln.spawn"))
+        if (host.Value == 0)
         {
             return;
         }
-        if (!_ripe.Remove(host.Value, out RipeCrop? ripe))
+        string? off = _seedlings.Count == 0 ? "Crops Regrow was on at start, the crop regrows"
+            : settings == null ? "the harvest settings are not loaded"
+            : !settings.AutoReplant ? "Auto Replant is off"
+            : player.Value == 0 ? "no player looted it"
+            : !Capabilities.Is(CropsCapability) ? $"Kiln's {CropsCapability} is not available"
+            : !Capabilities.Is("kiln.spawn") ? "Kiln's kiln.spawn is not available"
+            : null;
+        if (off != null)
+        {
+            // Only a planted ripe crop is worth a line (every chest and wild plant is looted too).
+            if (_traceLines < TraceInfoLines && Capabilities.Is(CropsCapability) && AskRipe(host) is RipeCrop looted)
+            {
+                Trace($"loot of ripe {looted.Template} (entity {host.Value}) by player {player.Value}: no seedling used ({off})");
+            }
+            return;
+        }
+        bool seenRipening = _ripe.Remove(host.Value, out RipeCrop? ripe);
+        if (!seenRipening)
         {
             // Not seen ripening (the watch started after it ripened and before Kiln reported it): ask Kiln now, while the stage is still there.
             ripe = AskRipe(host);
@@ -489,10 +559,18 @@ public sealed partial class PerennialCropsMod
                 return;
             }
         }
-        if (_replantWatch.ContainsKey(ripe.Root.Value) || !_seedlings.TryGetValue(ripe.Template, out string? seedling))
+        if (_replantWatch.ContainsKey(ripe!.Root.Value))
         {
+            Trace($"loot of ripe {ripe.Template} (entity {host.Value}) by player {player.Value}: its root {ripe.Root.Value} is already being replanted");
             return;
         }
+        if (!_seedlings.TryGetValue(ripe.Template, out string? seedling))
+        {
+            Trace($"loot of ripe {ripe.Template} (entity {host.Value}) by player {player.Value}: not in the seedling list (regrows or has no seedling), no seedling used");
+            return;
+        }
+        Trace($"loot of ripe {ripe.Template} (entity {host.Value}, root {ripe.Root.Value}, {(seenRipening ? "seen ripening" : "asked at the loot")}) by player {player.Value}: "
+            + $"looking for {seedling}; sources: backpack, then linked chests {OnOff(PlantingPrefsOf(player).FromLinkedChests)}, then base storage {OnOff(PlantingPrefsOf(player).FromBaseStorage)}");
         var watch = new ReplantWatch(ripe.Root, host, ripe.Template, seedling, ripe.Position, ripe.Yaw, player, Environment.TickCount64);
         _replantWatch[ripe.Root.Value] = watch;
         Pay(watch);
@@ -528,6 +606,9 @@ public sealed partial class PerennialCropsMod
         }
         try
         {
+            InventoryContents? bag = Items.Read(watch.Player);
+            Trace($"{watch.Template}: taking 1 {item.Name} (item {item.Id.Value}) from the backpack of player {watch.Player.Value}, which holds "
+                + (bag == null ? "an unreadable inventory" : bag.Count(item.Id).ToString(CultureInfo.InvariantCulture)));
             watch.Payment = Items.Take(watch.Player, item.Id, 1);
         }
         catch (Exception error) when (error is KilnUnavailableException || error is InvalidOperationException || error is ArgumentException)
@@ -619,12 +700,17 @@ public sealed partial class PerennialCropsMod
     {
         Task<ItemsResult> payment = watch.Payment!;
         watch.Payment = null;
+        string source = watch.PayingFrom ?? "backpack";
+        string outcome = payment.IsCompletedSuccessfully
+            ? $"{payment.Result.Status}, {payment.Result.Done} of {payment.Result.Requested} taken{(string.IsNullOrEmpty(payment.Result.Message) ? "" : " (" + payment.Result.Message + ")")}"
+            : payment.IsFaulted ? $"failed ({payment.Exception?.GetBaseException().Message})" : "cancelled";
+        Trace($"{watch.Template}: take from the {source}" + (watch.PayingFrom != null && !watch.PaidChest.IsNone ? $" (container {watch.PaidChest.Value})" : "") + $": {outcome}");
         if (payment.IsCompletedSuccessfully && payment.Result.Ok)
         {
-            watch.PaidFrom = watch.PayingFrom ?? "backpack";
+            watch.PaidFrom = source;
             return;
         }
-        HarvestSettings? settings = _harvest?.Value;
+        PlantingPrefsMessage sources = PlantingPrefsOf(watch.Player);
         ItemInfo? item = Items.Lookup(watch.Seedling);
         if (watch.PayingFrom != null)
         {
@@ -632,34 +718,37 @@ public sealed partial class PerennialCropsMod
             Drop(watch, "the seedling could not be taken from base storage: not replanted");
             return;
         }
-        if (settings?.ReplantFromLinkedChests == true && item != null)
+        if (sources.FromLinkedChests && item != null)
         {
             string id = Guid.NewGuid().ToString("N");
             string payload = string.Create(CultureInfo.InvariantCulture, $"{id};{item.Id.Value};1;{watch.Player.Value}");
             if (Mods.Send(LogisticsId, TakeItemMethod, payload))
             {
+                Trace($"{watch.Template}: asked Streamlined Logistics for 1 {item.Name} from the linked chests");
                 watch.AskedId = id;
                 watch.AskedAt = Environment.TickCount64;
                 _replantAsked[id] = watch;
                 return;
             }
+            Trace($"{watch.Template}: Streamlined Logistics is not loaded, linked chests skipped");
         }
         if (PayFromBase(watch))
         {
             return;
         }
-        Drop(watch, "no seedling in the backpack" + (settings?.ReplantFromLinkedChests == true ? ", Streamlined Logistics is not loaded" : "")
-            + (settings?.ReplantFromBaseStorage == true ? " and none in base storage" : "") + ": not replanted");
+        Drop(watch, "no seedling in the backpack" + (sources.FromLinkedChests ? ", Streamlined Logistics is not loaded" : "")
+            + (sources.FromBaseStorage ? " and none in base storage" : "") + ": not replanted");
     }
 
-    /// <summary>Replant From Base Storage: takes the seedling from the storage of the crop's base (true when the take is on its way).</summary>
+    /// <summary>From Base Storage: takes the seedling from the storage of the crop's base (true when the take is on its way).</summary>
     private bool PayFromBase(ReplantWatch watch)
     {
-        if (_harvest?.Value.ReplantFromBaseStorage != true || Items.Lookup(watch.Seedling) is not ItemInfo item)
+        if (!PlantingPrefsOf(watch.Player).FromBaseStorage || Items.Lookup(watch.Seedling) is not ItemInfo item)
         {
             return false;
         }
         List<(EntityId Chest, int Count)> stock = BaseStockAt(watch.Player, watch.Position, item.Id);
+        Trace($"{watch.Template}: base storage around {watch.Position.X:0.#}, {watch.Position.Y:0.#}, {watch.Position.Z:0.#} holds {Total(stock)} {item.Name} in {stock.Count} containers");
         List<(Task<ItemsResult> Take, int Count)> takes = TakeFromBase(stock, item.Id, 1);
         if (takes.Count == 0)
         {
@@ -684,13 +773,14 @@ public sealed partial class PerennialCropsMod
             return;
         }
         watch.AskedId = null;
+        Trace($"{watch.Template}: Streamlined Logistics answered {(parts[1] == "1" ? "taken" : "none taken")}");
         if (parts[1] == "1")
         {
             watch.PaidFrom = "linked chest";
         }
         else if (!PayFromBase(watch))
         {
-            Drop(watch, "no seedling in the backpack, the linked chests" + (_harvest?.Value.ReplantFromBaseStorage == true ? " or base storage" : "") + ": not replanted");
+            Drop(watch, "no seedling in the backpack, the linked chests" + (PlantingPrefsOf(watch.Player).FromBaseStorage ? " or base storage" : "") + ": not replanted");
         }
     }
 
