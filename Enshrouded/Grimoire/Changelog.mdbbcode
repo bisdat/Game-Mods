@@ -1,6 +1,12 @@
 ---
 lintDisable: [ MD041 ]
 ---
+## 1.5.1
+
+```
+HUD Lists - the F3 notice no longer always says "Update Kiln" when the HUD lists can't show the grimoire: it now names the cause Kiln gives (outdated Kiln, hook conflict, turned off by Kiln, or Send kiln.log) and its tooltip says what to do.
+```
+
 ## 1.5.0
 
 ```

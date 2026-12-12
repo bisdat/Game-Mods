@@ -1,7 +1,7 @@
 {
   "id": "grimoire",
   "name": "Grimoire - Spells and Arrows Slots",
-  "version": "1.5.0",
+  "version": "1.5.1",
   "description": "Spells and arrows kept out of the backpack in slots of their own, equipped and listed in the HUD in your own order. F3 opens the grimoire. Works in single player, hosted co-op and on dedicated servers (the server needs Grimoire too).",
   "authors": [
     "Fuzen777"
@@ -18,6 +18,12 @@
     "channel": "stable"
   },
   "changelog": [
+    {
+      "version": "1.5.1",
+      "notes": [
+        "HUD Lists - the F3 notice no longer always says \"Update Kiln\" when the HUD lists can't show the grimoire: it now names the cause Kiln gives (outdated Kiln, hook conflict, turned off by Kiln, or Send kiln.log) and its tooltip says what to do."
+      ]
+    },
     {
       "version": "1.5.0",
       "date": "2026-12-11",
