@@ -1,14 +1,15 @@
 {
   "id": "perennial-crops",
   "name": "Perennial Crops",
-  "version": "1.6.1",
+  "version": "1.7.2",
   "description": "Planted crops keep producing after harvest, the way the game's own banana, coconut and coffee do, with one regrowth time and an optional shared growth time. Harvesting one also harvests the ripe ones of the same kind around it, planted trees and bushes included, and planting a seedling plants the spots around it. Shift+F6 opens the settings.",
   "authors": [
     "Fuzen777"
   ],
-  "apiVersion": "0.2.50",
+  "license": "MIT",
+  "apiVersion": "0.2.57",
   "dependencies": {
-    "kiln": ">=0.2.0-dev.32.28"
+    "kiln": ">=0.2.0-dev.32.38"
   },
   "writes": [
     "InteractionOfferRuntime"
@@ -25,6 +26,38 @@
     "channel": "stable"
   },
   "changelog": [
+    {
+      "version": "1.7.2",
+      "date": "2026-12-13",
+      "notes": [
+        "Includes upstream 1.7.1 live Mode and Regrowth Time changes. Requires Kiln 0.2.0-dev.32.38 or newer.",
+        "Snap To Rows checks the soil at the snapped destination. Terrain-aware harvesting keeps separate Hit Plants and Fell Trees controls and queues overlapping targets only once."
+      ]
+    },
+    {
+      "version": "1.7.1",
+      "date": "2026-12-13",
+      "notes": [
+        "Mode - switching between Regrow, Replant and Off now applies at once, no restart needed.",
+        "Regrowth Time - applies at once.",
+        "Hide While Regrowing - now also applies to the game's own perennials (banana, coconut, coffee, date palm, hazelnut) in Replant and Off."
+      ]
+    },
+    {
+      "version": "1.7.0",
+      "date": "2026-12-13",
+      "notes": [
+        "Mode - new setting that replaces Crops Regrow and Auto Replant. Regrow: a harvested crop stays and produces again. Replant: it is used up and one of its seedlings is planted in its spot for you. Off: it is used up, as in the game. Your old settings carry over. Switching between Replant and Off applies at once; switching to or from Regrow needs a restart.",
+        "Hold to Skip Replant - new, on by default. In Replant mode, hold Interact (E, or Y on a controller) on a ripe crop to harvest it, and what Area Harvest takes with it, without replanting.",
+        "Area Harvest - new Stop at Other Terrain setting, on by default: area harvest stops where the ground changes (other soil, rock, a drop), so only the field you harvest in is taken.",
+        "Keys - Toggle Auto Replant (Replant / Off) and Toggle Area Harvest, unbound by default, each with a notification showing the new setting. Bind them in Kiln's Keys tab.",
+        "Settings Window - Mode, Area Harvest (Off, Same Kind, Any Crop), Area Planting (Off, Grid, Row, Fill Plot) and seedling Sources (Off, Base Storage, Linked Chests) are now rows of buttons that keep every choice in view. They replace Harvest Any Crop, the planting Mode drop-down, From Base Storage and From Linked Chests.",
+        "Settings Window - sections are now Crops, Area Harvest, Area Planting and Seedlings, settings that apply in every mode come first, slider names sit in a column on the left so every slider lines up, hints sit above the settings they affect, settings that don't apply to your current choices are greyed out, and the descriptions are shorter. Mod Enabled is left to Kiln's menu.",
+        "Settings Window - fixed: changing Sync Growth Time, Growth Time, Regrowth Time or Hide While Regrowing now shows at once, and a change that needs a restart says so at the top of the window.",
+        "Sources - Linked Chests now also takes seedlings from base storage once your linked chests run out.",
+        "Snap To Rows - with Kiln 0.2.0-dev.32.38 or newer, the seedling you place at the snapped spot is planted by the game itself, like any seedling you place by hand."
+      ]
+    },
     {
       "version": "1.6.1",
       "date": "2026-12-12",

@@ -39,6 +39,7 @@ if ($LASTEXITCODE -ne 0) { throw 'The build failed.' }
 if (Test-Path $modRoot) { Remove-Item $modRoot -Recurse -Force }
 New-Item -ItemType Directory -Force $modRoot | Out-Null
 Copy-Item $manifestPath $modRoot
+Copy-Item (Join-Path $projectRoot '..' '..' 'LICENSE') $modRoot
 $iconPath = Join-Path $sourceRoot 'mod-icon.png'
 if (Test-Path $iconPath) { Copy-Item $iconPath $modRoot }
 foreach ($name in "$($manifest.entryAssembly)", [IO.Path]::ChangeExtension($manifest.entryAssembly, '.pdb')) {

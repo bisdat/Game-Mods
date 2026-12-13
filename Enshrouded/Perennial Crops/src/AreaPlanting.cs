@@ -21,7 +21,8 @@ internal sealed record PlantingPrefsMessage(bool Enabled, byte Mode, byte GridWi
         (byte)Math.Clamp(s.GridWidth, AreaPlanner.MinSide, AreaPlanner.MaxSide), (byte)Math.Clamp(s.GridLength, AreaPlanner.MinSide, AreaPlanner.MaxSide),
         (byte)Math.Clamp(s.RowLength, AreaPlanner.MinRow, AreaPlanner.MaxRow), (byte)Math.Clamp(s.MaxPlants, AreaPlanner.MinPlants, byte.MaxValue),
         (float)AreaPlanner.ClampSpacing(s.CropSpacing), (float)AreaPlanner.ClampSpacing(s.TreeSpacing), s.SameSoilOnly, s.SnapToRows, s.PlantFromLinkedChests,
-        s.PlantFromBaseStorage, s.SeedlingToasts, s.StopAtOtherTerrain, s.AllowCloserThanVanilla,
+        // Seedling Sources (1.6.2): Linked Chests includes Base Storage.
+        s.PlantFromBaseStorage || s.PlantFromLinkedChests, s.SeedlingToasts, s.StopAtOtherTerrain, s.AllowCloserThanVanilla,
         (uint)Math.Clamp(s.MaxPlants, AreaPlanner.MinPlants, AreaPlanner.MaxPlantsLimit));
 
     /// <summary>Max Plants: the wide value (1.5.7, up to 500), else the byte an older game sent.</summary>
@@ -45,7 +46,7 @@ internal sealed record PlantingPrefsMessage(bool Enabled, byte Mode, byte GridWi
 
 /// <summary>Player to server: the player pressed place with a seedling at this spot (the building cursor's target, else the crosshair). The server
 /// plants around a planted crop there when the game refused the seedling for it (1.4.11). <see cref="Snapped"/>: the spot is Snap To Rows' target
-/// for the building cursor, where the game refuses every seedling (Kiln reports no soil under a moved cursor), so the server plants it (1.5.2).</summary>
+/// for the building cursor. If placement fails, the server checks the snapped spot before trying to plant.</summary>
 internal sealed record PlantAroundMessage(uint Item, double X, double Y, double Z, bool Snapped = false) : INetMessage<PlantAroundMessage>
 {
     public void Encode(NetWriter w) => w.UInt32(Item).Double(X).Double(Y).Double(Z).Bool(Snapped);
@@ -126,6 +127,8 @@ public sealed partial class PerennialCropsMod
     // Player's half (the game's main thread; the host's preview plans on the tick thread and hands its plan over).
     private KeyBinding? _plantingToggleKey;
     private KeyBinding? _plantingModeKey;
+    private KeyBinding? _autoReplantKey;
+    private KeyBinding? _areaHarvestKey;
     private WorldFaceBatch? _previewFaces;
     private PreviewPlan? _shownPreview;
     private volatile PreviewPlan? _previewPlan;
@@ -258,7 +261,9 @@ public sealed partial class PerennialCropsMod
             _plantingChannel = Network.Channel(PlantingChannelName, "1", required: false)
                 .Register<PlantingPrefsMessage>(OnPlantingPrefs, NetDirection.ToServer)
                 .Register<PlantingFacingMessage>(OnPlantingFacing, NetDirection.ToServer)
-                .Register<PlantAroundMessage>(OnPlantAroundMessage, NetDirection.ToServer);
+                .Register<PlantAroundMessage>(OnPlantAroundMessage, NetDirection.ToServer)
+                // 1.6.5, registered last so the ids before it stay the same.
+                .Register<SkipReplantMessage>(OnSkipReplantMessage, NetDirection.ToServer);
             Network.ServerReady += OnPlantingServerReady;
         }
         catch (Exception error) when (error is KilnUnavailableException or InvalidOperationException)
@@ -272,6 +277,8 @@ public sealed partial class PerennialCropsMod
             {
                 _plantingToggleKey = KeyBindings.Register("perennial-crops.area-planting", "none", ToggleAreaPlanting, "Toggle Area Planting", Context.Info.Name);
                 _plantingModeKey = KeyBindings.Register("perennial-crops.planting-mode", "none", NextPlantingMode, "Next Planting Mode", Context.Info.Name);
+                _autoReplantKey = KeyBindings.Register("perennial-crops.auto-replant", "none", ToggleAutoReplant, "Toggle Auto Replant", Context.Info.Name);
+                _areaHarvestKey = KeyBindings.Register("perennial-crops.area-harvest", "none", ToggleAreaHarvest, "Toggle Area Harvest", Context.Info.Name);
             }
         }
         Log.Info($"area planting: {_plantedBy.Count} seedling items plant a growth root");
@@ -295,6 +302,10 @@ public sealed partial class PerennialCropsMod
         _plantingToggleKey = null;
         _plantingModeKey?.Dispose();
         _plantingModeKey = null;
+        _autoReplantKey?.Dispose();
+        _autoReplantKey = null;
+        _areaHarvestKey?.Dispose();
+        _areaHarvestKey = null;
         EndSnapCursor();
         _previewFaces?.Dispose();
         _previewFaces = null;
@@ -562,8 +573,7 @@ public sealed partial class PerennialCropsMod
     }
 
     /// <summary>A refused press: when a planted crop stands where the player aimed, the pattern is planted around that crop (it stays as it is).
-    /// At Snap To Rows' spot without a crop, the server plants the seedling there itself, then the pattern: the game refuses every seedling placed
-    /// through the moved building cursor, since Kiln reports no soil under it ("Terrain material unsuited", 1.5.2).</summary>
+    /// If the snapped spot is empty, the server checks the ground and available space before planting there.</summary>
     private void PlantAround(EntityId player, uint itemId, Point3 at, bool snapped)
     {
         long now = Environment.TickCount64;
@@ -965,7 +975,7 @@ public sealed partial class PerennialCropsMod
                     _mod.GroundUnknown(result.Reason);
                     return GroundProbe.Unknown;
                 }
-                probe = GroundProbe.Of(result.Hit is VoxelRayHit hit ? new GroundHit(hit.Position.Y, hit.Material) : null);
+                probe = GroundProbe.Of(result.Hit is VoxelRayHit hit ? new GroundHit(hit.Position.Y, hit.Material, hit.Voxel) : null);
             }
             catch (Exception error) when (error is KilnUnavailableException || error is InvalidOperationException || error is ArgumentException)
             {
@@ -1039,6 +1049,47 @@ public sealed partial class PerennialCropsMod
         Hud.Toast($"Planting Mode: {ModeLabel(next)}", ToastKind.Info, 2);
     }
 
+    /// <summary>Toggle Auto Replant (1.6.4): Mode Replant &lt;-&gt; Off. Never from or to Regrow, which the key isn't about.</summary>
+    private void ToggleAutoReplant()
+    {
+        if (_crops?.Value is not CropSettings settings)
+        {
+            return;
+        }
+        if (_crops.IsFromServer("mode"))
+        {
+            Hud.Toast("Auto Replant: Set By The Server", ToastKind.Info, 2);
+            return;
+        }
+        if (settings.Mode == CropMode.Regrow)
+        {
+            Hud.Toast("Auto Replant: Mode Is Regrow", ToastKind.Info, 2);
+            return;
+        }
+        CropMode next = settings.Mode == CropMode.Replant ? CropMode.Off : CropMode.Replant;
+        Change(_crops, "mode", next);
+        // A crop plan from before 1.7.1 that started in Regrow: crops stay perennial until a restart.
+        string restart = !_modeLive && _bootCrops?.Mode == CropMode.Regrow ? " (After A Restart)" : "";
+        Hud.Toast($"Auto Replant: {(next == CropMode.Replant ? "Replant" : "Off")}{restart}", ToastKind.Info, 2);
+    }
+
+    /// <summary>Toggle Area Harvest (1.6.4): on &lt;-&gt; off, keeping Same Kind or Any Crop.</summary>
+    private void ToggleAreaHarvest()
+    {
+        if (_harvest?.Value is not HarvestSettings settings)
+        {
+            return;
+        }
+        if (_harvest.IsFromServer("areaHarvest"))
+        {
+            Hud.Toast("Area Harvest: Set By The Server", ToastKind.Info, 2);
+            return;
+        }
+        bool on = !settings.AreaHarvest;
+        Change(_harvest, "areaHarvest", on);
+        Hud.Toast(!on ? "Area Harvest: Off" : settings.HarvestAnyCrop ? "Area Harvest: Any Crop" : "Area Harvest: Same Kind", ToastKind.Info, 2);
+    }
+
     private static string ModeLabel(PlantingMode mode) => mode switch
     {
         PlantingMode.Row => "Row",
@@ -1089,6 +1140,7 @@ public sealed partial class PerennialCropsMod
                 _sentPrefs = prefs;
             }
         }
+        StepHoldToSkip(settings);
         ItemId? held = GameInput.Available ? GameInput.HeldItem : null;
         string? seedling = held is ItemId id ? NameOf(id) : null;
         if (!settings.AreaPlanting || !AreaPlanner.IsSeedling(seedling))
@@ -1155,7 +1207,8 @@ public sealed partial class PerennialCropsMod
             Point3 snapped = AreaPlanner.Snap(new Point3(aimed.X, aimed.Y, aimed.Z), preview.Plan.Crops, preview.Plan.Spacing, out bool onRows);
             if (onRows)
             {
-                SnapCursorTo(snapped);
+                byte? soil = preview.Plan.CursorMaterialAt(snapped);
+                SnapCursorTo(soil.HasValue ? preview.Plan.Hand : snapped, soil);
             }
             else
             {
@@ -1398,8 +1451,8 @@ public sealed partial class PerennialCropsMod
         }
     }
 
-    /// <summary>Points the game's building cursor at the snapped spot, so the seedling planted by hand lands on the rows too.</summary>
-    private void SnapCursorTo(Point3 spot)
+    /// <summary>Use the snapped voxel when sampled. Until then, leave material validation to Kiln and the server.</summary>
+    private void SnapCursorTo(Point3 spot, byte? soil)
     {
         if (!BuildCursor.Available)
         {
@@ -1429,10 +1482,16 @@ public sealed partial class PerennialCropsMod
         }
         try
         {
-            _snapCursor.SetTarget(new WorldPosition(spot.X, spot.Y, spot.Z), Vector3.UnitY);
+            WorldPosition target = new WorldPosition(spot.X, spot.Y, spot.Z);
+            if (!_snapCursor.SetTargetWithMaterial(target, Vector3.UnitY, soil))
+            {
+                // A refused update can leave the previous target active.
+                ClearSnapTarget();
+            }
         }
         catch (ArgumentOutOfRangeException error)
         {
+            ClearSnapTarget();
             Log.Debug($"snap to rows: {error.Message}");
         }
     }
