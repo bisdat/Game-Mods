@@ -26,6 +26,8 @@ namespace StreamlinedLogistics;
 public sealed class StreamlinedLogisticsMod : Mod
 {
     private const string OpenBindingId = "streamlined-logistics.open";
+    // Kiln.Gameplay's capability for ContainerActionEvent (a chest's Sort button), which Chest Sort needs.
+    private const string ChestSortCapability = "gameplay.container_ops";
     private const string OpenDefaultKey = "F2";
     private const string StateFileName = "streamlined-logistics.json";
     // The mod was called Remote Chests (id remote-chests) up to 0.7.1: its settings, links, favorites and key are taken over once.
@@ -239,6 +241,10 @@ public sealed class StreamlinedLogisticsMod : Mod
     private EventSubscription? _interactions;
     // Auto Quick Deposit (since 0.10.23): the game's "+N" pickups, and when the backpack was last checked after one.
     private EventSubscription? _pickups;
+    // Chest Sort (since 1.7.1): the Sort button's ContainerActionEvent while the setting is not Game, and the chests being sorted.
+    private EventSubscription? _chestSorts;
+    private readonly HashSet<uint> _chestsSorting = new();
+    private bool _chestSortUnavailableLogged;
     private bool _pickupCheckPending;
     // Since 1.2.7, in place of a 10 s pause between automatic deposits: the items the last quick deposit left in the backpack (loot
     // of one of them starts no automatic deposit), Always Tidy's wait after loot, and what its warning already named.
@@ -336,6 +342,10 @@ public sealed class StreamlinedLogisticsMod : Mod
     private const long SalvageRecheckMilliseconds = 250;
     // After this long since the pickup a piece whose level still reads 0 is kept; one whose reads still change is judged as it reads.
     private const long SalvageGiveUpMilliseconds = 15000;
+    // A take Kiln refuses with SlotChanged (1.6.1; kiln.log 13 Dec 2026: "the game would have taken from other slots" while
+    // another mod swapped arrow stacks in the backpack, whose own refused takes went through when sent again) is tried again
+    // after SalvageRecheckMilliseconds, at most this many times in all.
+    private const int SalvageTakeTries = 6;
     private SalvageBalancing? _salvageBalancing;
     // The names a chest can be given from the Chests tab's list (the tree's groups and sub-categories), read while drawing.
     private volatile IReadOnlyList<string> _chestNameChoices = Array.Empty<string>();
@@ -362,6 +372,10 @@ public sealed class StreamlinedLogisticsMod : Mod
     private string _newCategoryName = "";
     private string? _renamingCategory;
     private string _categoryRenameText = "";
+    // The height of the Categories tab's "Your Categories" rows at the last drawing (0: not drawn yet).
+    private float _ownCategoryRowsHeight;
+    // The fold key of the Categories tab's "Your Categories" section, kept with the list's folded headers.
+    private const string OwnCategoriesFoldKey = "categories-tab:your-categories";
     private string? _deletingCategory;
     // The category whose items are being chosen below the list (since 1.2.8), and that list's search.
     private string? _pickingCategory;
@@ -458,6 +472,8 @@ public sealed class StreamlinedLogisticsMod : Mod
         _interactions = null;
         _pickups?.Dispose();
         _pickups = null;
+        _chestSorts?.Dispose();
+        _chestSorts = null;
         DropGameScreenFavorites();
         DropChestButton();
         _renderFrames?.Dispose();
@@ -530,7 +546,7 @@ public sealed class StreamlinedLogisticsMod : Mod
         if (!Client.IsHosting)
         {
             _gemOfferPlayer = default; // Kiln clears forge offers on world exit.
-            if (_snapshot != null || _linkedChests.Count > 0 || _chestKinds.Count > 0 || _keepRules.Count > 0 || _slotKeepRules.Count > 0 || _craftSources.Count > 0 || _pickups != null || _clientActions != null || _otherQuickDepositRuns != null || _favoriteMarks != null || _favoriteTints != null || _favoriteClicks != null || _chestButton != null || _depositHighlight != null || _lastStationOutputsMs != 0 || _stationLendingApplied != null)
+            if (_snapshot != null || _linkedChests.Count > 0 || _chestKinds.Count > 0 || _keepRules.Count > 0 || _slotKeepRules.Count > 0 || _craftSources.Count > 0 || _pickups != null || _chestSorts != null || _clientActions != null || _otherQuickDepositRuns != null || _favoriteMarks != null || _favoriteTints != null || _favoriteClicks != null || _chestButton != null || _depositHighlight != null || _lastStationOutputsMs != 0 || _stationLendingApplied != null)
             {
                 _snapshot = null;
                 _linkedChests.Clear();
@@ -548,6 +564,9 @@ public sealed class StreamlinedLogisticsMod : Mod
                 _interactions = null;
                 _pickups?.Dispose();
                 _pickups = null;
+                _chestSorts?.Dispose();
+                _chestSorts = null;
+                _chestsSorting.Clear();
                 _pickupCheckPending = false;
                 _tidyWait.Clear();
                 _stationDepositAtTick = 0;
@@ -577,6 +596,7 @@ public sealed class StreamlinedLogisticsMod : Mod
                 StartItemDetailCapture();
                 SyncCraftSources(tick.Step);
                 SyncStationLending();
+                SyncChestSort();
             }
             StepDepositHighlight(tick.Step);
             if (_stationDepositAtTick != 0 && Environment.TickCount64 >= _stationDepositAtTick)
@@ -1490,6 +1510,146 @@ public sealed class StreamlinedLogisticsMod : Mod
             // Kiln's default payer and recycle destination are both the player's inventory.
             Gems.OfferChestGems(forge.Player, new EntityId(chest));
         }
+    }
+
+    // ---- Chest Sort (since 1.7.1, asked 13 Dec 2026): while the setting is not Game, a chest's Sort button is canceled
+    // (ContainerActionEvent) and the chest is put in the setting's order by moves inside it (Items.MoveWithin), one at a time.
+    // Listening holds the world's item moves for one step (Kiln.Gameplay), so it only listens while the setting asks for it. ----
+
+    // Kiln's tick thread: listens for the Sort button while Chest Sort is not Game and Kiln can move inside a chest.
+    private void SyncChestSort()
+    {
+        bool wanted = (_settings?.Value.ChestSort ?? ChestRules.ChestSortGame) != ChestRules.ChestSortGame;
+        bool canSort = wanted && Items.MovesWithinAvailable && Capabilities.Is(ChestSortCapability);
+        if (wanted && !canSort && !_chestSortUnavailableLogged)
+        {
+            _chestSortUnavailableLogged = true;
+            Log.Warn($"chest sort: the game's sort stays (moves inside a chest: {Items.MovesWithinAvailable}, {ChestSortCapability}: {Capabilities.Is(ChestSortCapability)})");
+        }
+        if (canSort && _chestSorts == null)
+        {
+            try
+            {
+                _chestSorts = Events.On<ContainerActionEvent>(OnContainerAction);
+                Log.Info("chest sort: the Sort button of chests now sorts by " + ChestRules.ChestSortChoices[Math.Clamp(_settings!.Value.ChestSort, 0, 2)]);
+            }
+            catch (Exception problem)
+            {
+                Problem($"chest sort: the Sort button could not be watched ({problem.GetType().Name}: {problem.Message}): the game's sort stays");
+            }
+        }
+        else if (!canSort && _chestSorts != null)
+        {
+            _chestSorts.Dispose();
+            _chestSorts = null;
+            Log.Info("chest sort: the game's own sort is back");
+        }
+    }
+
+    // Kiln's tick thread (the event's Pre): a chest's Sort button. The game's sort is canceled and ours runs instead.
+    private void OnContainerAction(ContainerActionEvent action)
+    {
+        int mode = _settings?.Value.ChestSort ?? ChestRules.ChestSortGame;
+        if (action.Action != ContainerActionKind.Sort || mode == ChestRules.ChestSortGame || !Client.IsHosting || !Items.MovesWithinAvailable)
+        {
+            return;
+        }
+        ChestKind kind = KindOf(action.Container);
+        if (kind != ChestKind.Magic && kind != ChestKind.Regular)
+        {
+            return;
+        }
+        action.Cancel();
+        if (!_chestsSorting.Add(action.Container.Value))
+        {
+            return;
+        }
+        _ = SortChestSafely(action.Container, mode);
+    }
+
+    private async Task SortChestSafely(EntityId chest, int mode)
+    {
+        try
+        {
+            await SortChest(chest, mode);
+        }
+        catch (Exception problem)
+        {
+            Problem($"chest sort: chest {chest.Value} stopped: {problem.GetType().Name}: {problem.Message}");
+        }
+        finally
+        {
+            _chestsSorting.Remove(chest.Value);
+        }
+    }
+
+    // One stack at a time: the slot whose stack comes next is moved to the first slot not yet in order (a swap, a move into an
+    // empty slot, or a merge onto a smaller stack of the same item), then the chest is read again. Stops at the first refusal.
+    private async Task SortChest(EntityId chest, int mode)
+    {
+        long started = Environment.TickCount64;
+        LoadCategoriesIfChanged();
+        CategoryTable? categories = mode == ChestRules.ChestSortCategoryFile ? _categories : null;
+        var stacks = new Dictionary<(uint Item, int Level, int Rarity), (string Name, int Tier, int Category, int Place)>();
+        int moves = 0;
+        int placed = 0;
+        int limit = -1;
+        while (true)
+        {
+            if (Items.Read(chest) is not InventoryContents contents)
+            {
+                Log.Warn($"chest sort: chest {chest.Value} could not be read after {moves} move(s)");
+                return;
+            }
+            IReadOnlyList<InventorySlot> slots = contents.Slots;
+            if (limit < 0)
+            {
+                limit = 2 * slots.Count + 10;
+            }
+            var keys = new List<ChestRules.SortStack?>(slots.Count);
+            foreach (InventorySlot slot in slots)
+            {
+                if (slot.IsEmpty)
+                {
+                    keys.Add(null);
+                    continue;
+                }
+                uint item = slot.Item.Value;
+                int rarity = RarityOf(slot);
+                if (!stacks.TryGetValue((item, slot.Level, rarity), out var known))
+                {
+                    string? debugName = Items.Get(slot.Item)?.Name;
+                    (int category, int place) = categories?.PlaceOf(item, debugName) ?? (-1, -1);
+                    known = (NameOfItem(item), ChestRules.TierOf(debugName), category, place);
+                    stacks[(item, slot.Level, rarity)] = known;
+                }
+                keys.Add(new ChestRules.SortStack(item, known.Name, known.Tier, slot.Level, rarity, slot.Count, known.Category, known.Place));
+            }
+            while (placed < slots.Count && ChestRules.NextSortSource(keys, placed, mode) == placed)
+            {
+                placed++;
+            }
+            int source = placed < slots.Count ? ChestRules.NextSortSource(keys, placed, mode) : -1;
+            if (source < 0)
+            {
+                break;
+            }
+            if (moves >= limit)
+            {
+                Log.Warn($"chest sort: chest {chest.Value} stopped after {moves} moves, still not in order");
+                return;
+            }
+            InventorySlot from = slots[source];
+            MoveResult result = await Items.MoveWithin(chest, from, slots[placed], from.Count, MoveOptions.Silent);
+            moves++;
+            if (result.Status is not (ItemsStatus.Done or ItemsStatus.Partial))
+            {
+                Log.Warn($"chest sort: chest {chest.Value} stopped after {moves} move(s): {result.Status}{(result.Message.Length > 0 ? " (" + result.Message + ")" : "")}");
+                return;
+            }
+        }
+        Log.Info(string.Create(CultureInfo.InvariantCulture,
+            $"chest sort: chest {chest.Value} sorted by {ChestRules.ChestSortChoices[mode]} in {moves} move(s), {Environment.TickCount64 - started} ms"));
     }
 
     private void WithdrawForgeGems(EntityId chest = default)
@@ -3344,7 +3504,9 @@ public sealed class StreamlinedLogisticsMod : Mod
         SettingSlider(ui, "stationDepositSeconds", "Station Deposit Interval (s)", settings.StationDepositSeconds, ChestRules.MinStationDepositSeconds, ChestRules.MaxStationDepositSeconds,
             "How often Station Auto Deposit empties the stations.");
         SettingChoice(ui, "autoNameChests", "Auto-Name Chests", settings.AutoNameChests, ChestRules.AutoNameChoices,
-            "When Quick Deposit or Re-Sort finds no chest named for an item with room, the closest chest that still has its default name is named for it.\nChildren: its sub-category (Weapons). Parent: its group (Gear).");
+            "When Quick Deposit or Re-Sort finds no chest named for an item with room, the closest linked chest that still has its default name is named for it.\nChildren: its sub-category (Weapons). Parent: its group (Gear).");
+        SettingChoice(ui, "chestSort", "Chest Sort", settings.ChestSort, ChestRules.ChestSortChoices,
+            "What a chest's Sort button does in the world you host.\nGame: the game's own sort. Name Then Tier: by item name, then tier, then level and rarity for gear.\nCategory File: by category in chestsort_categories.json, then by each item's place in that category's list, so you order a category's items by reordering the file. Items the file doesn't list go after them, by name then tier.");
         DrawRules(ui, salvage: false);
         ui.Separator("Salvage");
         SettingToggle(ui, "autoSalvage", "Auto Salvage", settings.AutoSalvage,
@@ -4124,8 +4286,34 @@ public sealed class StreamlinedLogisticsMod : Mod
         }
         if ((_settings?.Value.AutoSalvage ?? false) && !pickup.SlotInventory.IsNone && _salvageQueue.Count < 64)
         {
-            _salvageQueue.Add(new SalvageCandidate(SlotId.Of(pickup.SlotInventory, pickup.SlotIndex).Value, pickup.ItemId, Environment.TickCount64));
+            var candidate = new SalvageCandidate(SlotId.Of(pickup.SlotInventory, pickup.SlotIndex).Value, pickup.ItemId, Environment.TickCount64);
+            candidate.Entity = LandedEntity(pickup, candidate.Slot);
+            _salvageQueue.Add(candidate);
         }
+    }
+
+    // The item entity of the piece in the slot the pickup names, when it is already there (loot from a container may land a step
+    // later; then the first read that finds it in that slot records it). 0 when unknown.
+    private static uint LandedEntity(ItemPickupEvent pickup, ulong slotValue)
+    {
+        try
+        {
+            if (Items.Read(pickup.SlotInventory) is { } contents)
+            {
+                foreach (InventorySlot slot in contents.Slots)
+                {
+                    if (slot.Slot.Value == slotValue && !slot.IsEmpty && slot.Item.Value == pickup.ItemId && !slot.ItemEntity.IsNone)
+                    {
+                        return slot.ItemEntity.Value;
+                    }
+                }
+            }
+        }
+        catch (Exception)
+        {
+            // Not readable here: the salvage pass reads the slot itself.
+        }
+        return 0;
     }
 
     // Taking from one of the player's own chests is no loot: a storage chest in a base, or a linked one. A dungeon's or a ruin's
@@ -4148,7 +4336,7 @@ public sealed class StreamlinedLogisticsMod : Mod
     // level and rarity it last read (and since when), so it is salvaged only once they have settled.
     private sealed class SalvageCandidate(ulong slot, uint item, long pickedUpTick)
     {
-        public ulong Slot { get; } = slot;
+        public ulong Slot { get; set; } = slot;
         public uint Item { get; } = item;
         public long PickedUpTick { get; } = pickedUpTick;
         public int Tries { get; set; }
@@ -4156,6 +4344,11 @@ public sealed class StreamlinedLogisticsMod : Mod
         public int Rarity { get; set; } = -1;
         public long StableSinceTick { get; set; }
         public long NextCheckTick { get; set; }
+        // 1.6.1: the piece's own item entity once seen (at the pickup, or in its slot later), so a piece that moved away from the
+        // slot it was reported in is found again by its entity, never by its item id (that could be another copy the player owns).
+        public uint Entity { get; set; }
+        // 1.6.1: takes Kiln refused because the game would have taken from another slot; retried a few steps later.
+        public int TakeTries { get; set; }
     }
 
     // The world's thread, at each step while loot waits: the looted gear that is due is looked at (one task for all of it); the
@@ -4244,6 +4437,38 @@ public sealed class StreamlinedLogisticsMod : Mod
                 {
                     slot = candidate;
                     break;
+                }
+            }
+            // The reported slot holds it: its entity, if not known yet. It doesn't (or holds another piece): with a known entity,
+            // the piece is looked for in every slot by that entity (1.6.1; kiln.log 13 Dec 2026, pieces "never found in the slot
+            // they were reported in" while another mod moved arrow stacks right after the loot).
+            if (slot != null && !slot.IsEmpty && slot.Item.Value == item && !slot.ItemEntity.IsNone)
+            {
+                if (candidateLoot.Entity == 0)
+                {
+                    candidateLoot.Entity = slot.ItemEntity.Value;
+                }
+                else if (slot.ItemEntity.Value != candidateLoot.Entity)
+                {
+                    slot = null;
+                }
+            }
+            if ((slot == null || slot.IsEmpty || slot.Item.Value != item) && candidateLoot.Entity != 0)
+            {
+                InventorySlot? moved = null;
+                foreach (InventorySlot candidate in playerRead.Contents.Slots)
+                {
+                    if (!candidate.IsEmpty && candidate.Item.Value == item && candidate.ItemEntity.Value == candidateLoot.Entity)
+                    {
+                        moved = candidate;
+                        break;
+                    }
+                }
+                if (moved != null)
+                {
+                    Log.Info($"auto salvage: {NameOfItem(item)} found in {moved.Slot.Inventory.Value}:{moved.Slot.Index}, not in the slot it was reported in");
+                    candidateLoot.Slot = moved.Slot.Value;
+                    slot = moved;
                 }
             }
             // Only gear still where it landed, in the backpack (not worn, not in the hotbars), no favorite, a rule's kind.
@@ -4344,9 +4569,18 @@ public sealed class StreamlinedLogisticsMod : Mod
                 Log.Info($"auto salvage: {name}: no room for {count} rune(s)");
                 continue;
             }
-            if ((await Items.TakeSlot(player, slot, false)).Status != ItemsStatus.Done)
+            ItemsResult taken = await Items.TakeSlot(player, slot, false);
+            if (taken.Status != ItemsStatus.Done)
             {
-                Log.Info($"auto salvage: {name}: the game kept it");
+                if (taken.Status == ItemsStatus.SlotChanged && candidateLoot.TakeTries + 1 < SalvageTakeTries)
+                {
+                    candidateLoot.TakeTries++;
+                    candidateLoot.NextCheckTick = Environment.TickCount64 + SalvageRecheckMilliseconds;
+                    _salvageQueue.Add(candidateLoot);
+                    Log.Info($"auto salvage: {name}: refused ({taken.Reason}), trying again ({candidateLoot.TakeTries} of {SalvageTakeTries - 1})");
+                    continue;
+                }
+                Log.Info($"auto salvage: {name}: the game kept it ({taken.Reason})");
                 continue;
             }
             if (count > 0 && (await Items.Give(player, new ItemId(balancing.RuneItem), count, null, GiveOptions.AllOrNothing | GiveOptions.Notify, null)).Status != ItemsStatus.Done)
@@ -5207,7 +5441,9 @@ public sealed class StreamlinedLogisticsMod : Mod
                 Entity = container,
                 Label = name ?? (kind == ChestKind.Magic ? "Magic Chest" : "Chest"),
                 NameCategories = HandMadeBitsOfChestName(name),
-                Unnamed = name == null && Items.ContainerNamesAvailable,
+                // Auto-Name Chests names linked chests only (since 1.6.2): a Quick Stack Station also fills the base's unlinked
+                // chests, which keep their default name.
+                Unnamed = name == null && Items.ContainerNamesAvailable && ChestRules.FindLink(_state.Links, ToChestPosition(position)) >= 0,
                 SectionRanks = TreeSectionRanksOfChestName(name),
                 IsCatchAll = ChestRules.IsCatchAllName(name),
                 DistanceMeters = playerPlaced ? position.DistanceTo(playerPosition) : 0,
@@ -6369,7 +6605,10 @@ public sealed class StreamlinedLogisticsMod : Mod
         {
             ui.TextDisabled("Materials are sorted by the category file's material categories: " + snapshot.CategoriesNote);
         }
-        ui.TextDisabled(snapshot.CategoriesNote);
+        else
+        {
+            ui.TextDisabled(snapshot.CategoriesNote);
+        }
         if (tree && snapshot.OwnCategories != null)
         {
             DrawOwnCategories(ui, snapshot, snapshot.OwnCategories, snapshot.GroupChoices ?? new[] { CategoryTree.CustomGroup });
@@ -6447,7 +6686,11 @@ public sealed class StreamlinedLogisticsMod : Mod
     // Items tab's selected item. Every change is written to chestsort_categories.json in the game folder.
     private void DrawOwnCategories(UiDraw ui, Snapshot snapshot, IReadOnlyList<OwnCategory> own, IReadOnlyList<string> groupChoices)
     {
-        ui.Separator("Your Categories");
+        // Folds like the list's headers (since 1.6.4), kept in the state file: it is only needed while setting categories up.
+        if (!DrawFoldHeader(ui, OwnCategoriesFoldKey, "Your Categories", 0, own.Count))
+        {
+            return;
+        }
         ui.NextItemWidth(220 * ui.Scale);
         ui.InputText("##new-category", ref _newCategoryName, CategoryFileEditor.MaxNameLength);
         ui.Tooltip("The name of a new category of your own. A chest given this name collects its items.");
@@ -6464,8 +6707,19 @@ public sealed class StreamlinedLogisticsMod : Mod
             ui.TextDisabled("No categories of your own yet.");
             return;
         }
+        // The rows scroll in a region of their own (since 1.6.3): the screen doesn't scroll, so many categories of the player's own
+        // pushed All Categories out of sight. The region is as tall as the rows (measured the frame before), at most about 40 % of
+        // the height left, so All Categories keeps the rest.
+        float maxRowsHeight = Math.Max(ui.Cursor.AvailHeight * 0.4f, 150 * ui.Scale);
+        float rowsHeight = _ownCategoryRowsHeight > 0 ? Math.Min(_ownCategoryRowsHeight, maxRowsHeight) : maxRowsHeight;
+        if (!ui.BeginChild("own-categories", 0, rowsHeight))
+        {
+            ui.EndChild();
+            return;
+        }
         if (!ui.BeginTable("own-category-rows", "Category", "Group", "Items In Linked Chests", "Edit"))
         {
+            ui.EndChild();
             return;
         }
         foreach (OwnCategory category in own)
@@ -6529,27 +6783,17 @@ public sealed class StreamlinedLogisticsMod : Mod
                         _renamingCategory = null;
                     }
                 }
-                else if (_deletingCategory == category.Name)
-                {
-                    if (ui.SmallButton("Confirm Delete"))
-                    {
-                        string name = category.Name;
-                        _deletingCategory = null;
-                        Post(() => DeleteOwnCategory(name));
-                    }
-                    ui.SameLine();
-                    if (ui.SmallButton("Cancel"))
-                    {
-                        _deletingCategory = null;
-                    }
-                }
                 else
                 {
+                    // Delete asks again in place (since 1.6.3): Choose Items and Rename stay where they are, Delete becomes
+                    // Confirm Delete with Cancel after it.
+                    bool deleting = _deletingCategory == category.Name;
                     bool picking = _pickingCategory == category.Name;
                     if (ui.SmallButton(picking ? "Done" : "Choose Items"))
                     {
                         _pickingCategory = picking ? null : category.Name;
                         _pickSearch = "";
+                        _deletingCategory = null;
                     }
                     ui.Tooltip("Shows this category's items, to remove some or add any item of the game.");
                     ui.SameLine();
@@ -6560,16 +6804,36 @@ public sealed class StreamlinedLogisticsMod : Mod
                         _deletingCategory = null;
                     }
                     ui.SameLine();
-                    if (ui.SmallButton("Delete"))
+                    if (deleting)
                     {
-                        _deletingCategory = category.Name;
-                        _renamingCategory = null;
+                        if (ui.SmallButton("Confirm Delete"))
+                        {
+                            string name = category.Name;
+                            _deletingCategory = null;
+                            Post(() => DeleteOwnCategory(name));
+                        }
+                        ui.SameLine();
+                        if (ui.SmallButton("Cancel"))
+                        {
+                            _deletingCategory = null;
+                        }
                     }
-                    ui.Tooltip("Deletes the category. Its items go back to their usual categories.");
+                    else
+                    {
+                        if (ui.SmallButton("Delete"))
+                        {
+                            _deletingCategory = category.Name;
+                            _renamingCategory = null;
+                        }
+                        ui.Tooltip("Deletes the category. Its items go back to their usual categories.");
+                    }
                 }
             }
         }
         ui.EndTable();
+        // The rows' whole height, scrolled or not, plus a little so a region that fits them shows no scroll bar.
+        _ownCategoryRowsHeight = ui.Cursor.Y + 10 * ui.Scale;
+        ui.EndChild();
         OwnCategory? picked = null;
         foreach (OwnCategory category in own)
         {

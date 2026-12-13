@@ -7,6 +7,51 @@ How it works: the screen is a Kiln screen (`Ui.Screen`) drawn in the player's ga
 `Scripts\Build.ps1` runs the tests (`tests\ChestRulesTests`), builds against Kiln's assemblies in `<game>\kiln\host` and puts the mod in `dist\streamlined-logistics`; `-Install` also packs it as `Dist\Install\<Mod Name> <version>.zip` for the Kiln Launcher (`My Mods\Scripts\InstallZip.ps1`).
 
 
+## 1.7.1
+
+- **Chest Sort** (suggested by a user, asked by Fuzen 13 Dec 2026 as a test build): new setting `chestSort` (0 Game, 1 Name Then Tier, 2 Category File) on the Settings tab under Auto-Name Chests. While it is not Game and Kiln can move inside a chest (`Items.MovesWithinAvailable`, capability `gameplay.container_ops`), SL listens to `ContainerActionEvent` (`SyncChestSort`, in the periodic rule check; it unsubscribes when set back to Game, since a listener holds the world's item moves one step). A Sort on a regular or Magic chest is canceled and `SortChest` runs on the tick thread: read the chest, find the stack that belongs in the first slot not yet in order (`ChestRules.NextSortSource`, `CompareForSort`), `Items.MoveWithin` it there (a swap, a move into an empty slot, or a merge onto a smaller stack of the same item: partial stacks get merged on the way), read again, until only empty slots are left. Stops at the first refusal, or after 2 × slots + 10 moves; logs `chest sort: chest <id> sorted by <mode> in <n> move(s), <ms> ms`.
+- Name Then Tier: display name, then tier (`ChestRules.TierOf`: the first `T<n>` or `lvl<n>` of the debug name), level, rarity, item id, bigger stack first. Category File: `CategoryTable.PlaceOf` gives the first category of chestsort_categories.json listing the item and the index of the entry naming it (after a removing `-` entry, the entry that puts it back); listed stacks first by category then that index, the rest after by Name Then Tier. Tests in ChestRulesTests.
+- Limits: only where SL runs the world (a world you host); one move per sim step or so, so a big chest takes a moment; `MoveWithin` runs no transfer rules, so another mod's keep rules (slot locks) aren't seen and a locked stack can be moved. A player storage (Magic chest) slot filter could refuse a move: the sort then stops there.
+
+> [!warning]
+> Not yet seen in game.
+
+## 1.7.0
+
+- **Nexus upload** (Fuzen 13 Dec 2026) of 1.6.4: 1.6.1 to 1.6.4 below, same code; only the version and the player changelog (one 1.7.0 entry in `Changelog.mdbbcode` and `kiln.mod.json`, replacing those of 1.6.1 to 1.6.4) change.
+
+## 1.6.4
+
+- **Your Categories folds** (Fuzen 13 Dec 2026): its title is a DrawFoldHeader (key `categories-tab:your-categories` in the state's Collapsed set, open by default) showing the count; folded, the add field, table and picker are skipped, so All Categories gets the whole tab.
+
+> [!warning]
+> Not yet seen in game.
+
+## 1.6.3
+
+- **All Categories pushed out of sight** (user report 13 Dec 2026, shown by Fuzen's screenshot). The screen doesn't scroll and All Categories' region takes the height left under Your Categories, so each own category took a row from it until none was left. Your Categories' table now sits in its own scrolling child (`own-categories`): as tall as its rows (measured at the frame before, `_ownCategoryRowsHeight`), at most 40 % of the height left (at least 150 UI units). The Choose Items panel below it is unchanged.
+- The category file's note showed twice with the tree (once after "Materials are sorted by..."); now once.
+- **Delete confirms in place** (Fuzen 13 Dec 2026): the Edit column keeps Choose Items and Rename where they are while a delete is asked; the third button becomes Confirm Delete, then Cancel (before, Confirm Delete and Cancel replaced all three). Choose Items or Rename also cancels a pending delete.
+
+> [!warning]
+> Not yet seen in game.
+
+## 1.6.2
+
+- **Unlinked chests renamed at a Quick Stack Station** (user report 13 Dec 2026). A station's deposit reads every chest of its base (`ReadBaseChests`: regular chests, and Magic chests with Receive Quick Stacking on), linked or not, and Auto-Name Chests named any default-named one. `Unnamed` is now set only when the chest is linked (`ChestRules.FindLink`), so Auto-Name renames linked chests only; the station still deposits into the others. G twice and Re-Sort only read linked chests, so nothing changes there. Settings tooltip, config comment and Nexus page say "linked chest".
+
+> [!warning]
+> Not yet seen in game.
+
+## 1.6.1
+
+- **Auto Salvage missed loot** (Fuzen 12-13 Dec 2026, first suspected Reward Overhaul's affixes). kiln.log 13 Dec 04:32-04:37 (Kiln 32.38): 9 imprinted pieces salvaged fine, then pieces "never found in the slot it was reported in" and takes refused with `SlotChanged` "the game would have taken from other slots; nothing taken" (kiln-items engine.cpp run_take rolls back when the game's remove touches another slot), while another mod (likely loot-leveler) took and gave arrow stacks several times a second; its own refused takes went through when sent again. Reward Overhaul only stores instance data and is not involved.
+- **Found by its entity:** the candidate keeps the piece's item entity (read in `OnItemPickup` from the reported slot, or at the first read that finds it there). When the reported slot doesn't hold it, every slot is searched for that entity (never by item id, which could be another copy the player owns); kiln.log says `found in X:Y, not in the slot it was reported in`.
+- **Refused takes retried:** a `SlotChanged` take is queued again after 250 ms, up to 5 more times (`SalvageTakeTries`), logged with Kiln's reason; "the game kept it" now names the reason too.
+
+> [!warning]
+> Not yet seen in game.
+
 ## 1.6.0
 
 - **Gem Forge essence and Flame Altar upgrades from linked chests** (Kiln 0.2.0-dev.32.30, kiln#210 / kiln#211, our reports r43 / r44; asked by Fuzen 11 Dec 2026). `SyncCraftSources` now also sets `CraftSourceOptions.Gems` and `.Altar` (by reflection, like `Respec`, so older Kiln still loads it and just skips them). Only with Craft From Linked Chests on, since the options live on the craft sources. The log line lists the opt-ins the installed Kiln knows. Fuzen's test 11 Dec 2026 (Kiln 32.34): Gem Forge essence and Flame Altar upgrade both pay from linked chests.

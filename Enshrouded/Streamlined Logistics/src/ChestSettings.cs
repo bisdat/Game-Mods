@@ -93,9 +93,14 @@ public sealed class ChestSettings
     public int StationDepositSeconds { get; set; } = ChestRules.DefaultStationDepositSeconds;
 
     [ConfigKey("autoNameChests")]
-    [Comment("Auto-Name Chests. 0 Off. 1 Children: when Quick Deposit or Re-Sort finds no chest named for an item with room, the closest chest that still has its default name (and a free slot) is named for the item's sub-category (\"Weapons\"). 2 Parent: named for its group (\"Gear\").")]
+    [Comment("Auto-Name Chests. 0 Off. 1 Children: when Quick Deposit or Re-Sort finds no chest named for an item with room, the closest linked chest that still has its default name (and a free slot) is named for the item's sub-category (\"Weapons\"). 2 Parent: named for its group (\"Gear\").")]
     [Range(0, 2)]
     public int AutoNameChests { get; set; }
+
+    [ConfigKey("chestSort")]
+    [Comment("Chest Sort. What a chest's Sort button does in the world you host. 0 Game: the game's own sort. 1 Name Then Tier: stacks by item name, then tier, then level and rarity for gear. 2 Category File: by category in chestsort_categories.json, then by each item's place in that category's \"items\" list, so you order a category's items by reordering the file; items the file doesn't list go after them, by Name Then Tier.")]
+    [Range(0, 2)]
+    public int ChestSort { get; set; }
 
     [ConfigKey("highlightDepositedChests")]
     [Comment("Highlight Chests After A Deposit. On: the chests a quick deposit put items into are lit while your inventory is open and then for the Highlight Time. The chests themselves get the game's outline when Streamlined Logistics Glow is installed (greeneye\\streamlined-logistics-glow); otherwise each gets a box and its name.")]
