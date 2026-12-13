@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Runtime.CompilerServices;
@@ -85,7 +86,13 @@ public sealed partial class PerennialCropsMod : Mod
 
     public override void OnBoot(BootContext boot)
     {
-        CropSettings settings = Config.Register<CropSettings>(ConfigKind.Common, null).Value;
+        ModConfig<CropSettings> cropsFile = Config.Register<CropSettings>(ConfigKind.Common, null);
+        // Mode before 1.6.2 (settings not migrated yet): what the old Crops Regrow and Auto Replant say. OnLoad writes the same value.
+        CropSettings settings = Copy(cropsFile.Value);
+        if (OldMode(cropsFile, Config.Register<HarvestSettings>(ConfigKind.Server, null)) is CropMode old)
+        {
+            settings.Mode = old;
+        }
         string planPath = Path.Combine(Context.DataDirectory, PlanFile);
         Directory.CreateDirectory(Context.DataDirectory);
         if (!settings.Enabled)
@@ -110,7 +117,9 @@ public sealed partial class PerennialCropsMod : Mod
         CropPlan plan;
         try
         {
-            plan = CropPlanner.Plan(read, growth, settings.RegrowthSeconds, settings.HideWhileRegrowing, settings.CropsRegrow);
+            // Since 1.7.1 every Mode boots with the crops perennial: outside Regrow the running mod removes a harvested one (LiveMode.cs), so Mode
+            // switches while playing.
+            plan = CropPlanner.Plan(read, growth, settings.RegrowthSeconds, settings.HideWhileRegrowing, regrow: true);
         }
         catch (InvalidOperationException e)
         {
@@ -159,14 +168,14 @@ public sealed partial class PerennialCropsMod : Mod
             HitStages = new Dictionary<string, bool>(plan.HitStages, StringComparer.Ordinal),
             Seedlings = new Dictionary<string, string>(plan.Seedlings, StringComparer.Ordinal),
             PlantedBy = new Dictionary<string, string>(plan.PlantedBy, StringComparer.Ordinal),
+            AlwaysPerennial = true,
+            RefillWaits = new List<RefillWait>(plan.RefillWaits),
         }));
         foreach (string line in plan.Report)
         {
             Log.Info(line);
         }
-        string regrowth = settings.CropsRegrow
-            ? $"regrowth {settings.RegrowthSeconds} s, hide while regrowing {(settings.HideWhileRegrowing ? "on" : "off")}"
-            : "Crops Regrow off (crops are used up when harvested, area harvest only)";
+        string regrowth = $"Mode {settings.Mode} (switches while playing), regrowth {settings.RegrowthSeconds} s, hide while regrowing {(settings.HideWhileRegrowing ? "on" : "off")}";
         Log.Info($"{plan.Summary}; growth {(growth is double g ? g + " s for every plant" : "the game's own")}, {regrowth}; {plan.Patches.Count} templates patched");
     }
 
@@ -176,6 +185,8 @@ public sealed partial class PerennialCropsMod : Mod
         _harvest = Config.Register<HarvestSettings>(ConfigKind.Server, null);
         _planting = Config.Register<PlantingSettings>(ConfigKind.Client, null);
         MigrateReplantSources();
+        MigrateMode();
+        RefreshFileCrops();
         OpenWindowOnKey();
 
         BootModReport boot = Mods.BootState(Context.Info.Id);
@@ -205,20 +216,28 @@ public sealed partial class PerennialCropsMod : Mod
         _ownVerbs = new Dictionary<string, uint>(plan.OwnVerbs ?? new Dictionary<string, uint>(), StringComparer.Ordinal);
         _hitRoots = new Dictionary<string, string>(plan.HitRoots ?? new Dictionary<string, string>(), StringComparer.Ordinal);
         _hitStages = new Dictionary<string, bool>(plan.HitStages ?? new Dictionary<string, bool>(), StringComparer.Ordinal);
+        StartLiveMode(plan);
         StartAreaHarvest();
         StartReplanting(plan.Seedlings);
         StartAreaPlanting(plan.PlantedBy);
-        if (plan.Items == null || plan.Items.Count == 0)
+        List<ItemRecord> items = plan.Items ?? new List<ItemRecord>();
+        if (items.Count == 0 && _refillWaits.Count == 0)
         {
             return;
         }
         if (!Content.Available || !Content.GameDataAvailable)
         {
-            Log.Error("kiln.content or kiln.gamedata is not available: perennial crops would refill the hazelnut's or banana's produce");
+            Log.Error("kiln.content or kiln.gamedata is not available: perennial crops would refill the hazelnut's or banana's produce, and Regrowth Time waits for a restart");
             return;
         }
-        List<ItemRecord> items = plan.Items;
-        Content.OnReady(_ => SetRefillItems(items));
+        Content.OnReady(_ =>
+        {
+            if (items.Count > 0)
+            {
+                SetRefillItems(items);
+            }
+            RefillWaitsReady();
+        });
     }
 
     public override void OnUnload()
@@ -228,6 +247,7 @@ public sealed partial class PerennialCropsMod : Mod
         _queuedAt.Clear();
         _hitPending.Clear();
         _hitAt.Clear();
+        _terrainJobs.Clear();
         _wildWatch.Clear();
         StopReplanting();
         ForgetReplants();
@@ -359,7 +379,10 @@ public sealed partial class PerennialCropsMod : Mod
         // Every loot counts for wild plants, injected ones too: Kiln Auto Loot and other area harvest mods loot through Gameplay.Inject, and in 1.2.1
         // those wild plants were left regrowing.
         bool wildLoot = Lifecycle.IsServerRunning && WatchWild(e.Host, e.Injected || e.BypassInteraction ? "injected loot" : "loot", accepted: false);
-        if (Lifecycle.IsServerRunning)
+        // Hold to Skip Replant (1.6.5): the held crop and what its area harvest sends are not replanted.
+        bool skipTrigger = IsSkipTrigger(e.Host);
+        bool skipReplant = Lifecycle.IsServerRunning && TakeSkipMark(e.Host, e.Guest);
+        if (Lifecycle.IsServerRunning && !skipReplant)
         {
             // Every loot of a planted ripe crop, hand or injected (area harvest, Kiln Auto Loot): replanted once the game removed it.
             WatchReplant(e.Host, e.Guest);
@@ -406,7 +429,7 @@ public sealed partial class PerennialCropsMod : Mod
         {
             return;
         }
-        QueueAround(e.Guest, e.Host, crop, settings, e.LootAll);
+        QueueAround(e.Guest, e.Host, crop, settings, e.LootAll, skipTrigger);
         SendPending();
     }
 
@@ -460,6 +483,7 @@ public sealed partial class PerennialCropsMod : Mod
         _queuedAt.Clear();
         _hitPending.Clear();
         _hitAt.Clear();
+        _terrainJobs.Clear();
         _wildWatch.Clear();
         _wildLines = 0;
         _verbSettled.Clear();
@@ -473,42 +497,68 @@ public sealed partial class PerennialCropsMod : Mod
 
     private void OnTick(in TickInfo _)
     {
+        StepTerrainJobs();
+        StepFileCrops();
         SendPending();
         _hitPending.DispatchStep(SendHit);
         StepWildWatch();
+        StepRefillWaits();
         ScanWildVerbs();
         StepReplant();
         StepAreaPlanting();
     }
 
-    private void QueueAround(EntityId player, EntityId trigger, EntityInfo triggerCrop, HarvestSettings settings, bool lootAll)
+    private void QueueAround(EntityId player, EntityId trigger, EntityInfo triggerCrop, HarvestSettings settings, bool lootAll, bool skipReplant = false)
     {
         long now = Environment.TickCount64;
         foreach (uint id in _queuedAt.Where(entry => now - entry.Value > QueuedForgetMilliseconds).Select(entry => entry.Key).ToList())
         {
             _queuedAt.Remove(id);
         }
-        List<(EntityId Crop, uint Offer)> found = FindAround(trigger, triggerCrop, settings, out int regrowing, out int notOffered);
-        foreach ((EntityId crop, uint offer) in found)
+        List<(EntityId Crop, uint Offer, Point3 At)> found = FindAround(trigger, triggerCrop, settings, out int regrowing, out int notOffered);
+        foreach ((EntityId crop, uint _, Point3 _) in found)
         {
+            // Claimed while Stop at Other Terrain reads the ground, so another harvest close by doesn't send them twice.
             _queuedAt[crop.Value] = now;
-            _pending.Enqueue((player, crop, offer, lootAll));
         }
-        int queued = found.Count;
-        if (_harvestLines < MaxDiagnosticLines && (queued > 0 || regrowing > 0 || notOffered > 0))
+        WithinTerrain(settings, triggerCrop.Position, found.Select(f => f.At).ToList(), HarvestTerrain.CropLinkMeters, kept =>
         {
-            _harvestLines++;
-            string which = settings.HarvestAnyCrop ? "ripe crop(s)" : "ripe crop(s) of the same kind";
-            double areaMeters = HarvestRules.AreaMeters(settings.AreaSizeMeters);
-            Log.Info($"player {player.Value} harvested {triggerCrop.TemplateName}: {queued} more {which} in the {areaMeters:0.#} m square sent for harvest ({regrowing} regrowing, {notOffered} with no harvest offered)");
-        }
+            long at = Environment.TickCount64;
+            var keep = kept == null ? null : new HashSet<int>(kept);
+            int queued = 0;
+            for (int i = 0; i < found.Count; i++)
+            {
+                (EntityId crop, uint offer, Point3 _) = found[i];
+                if (keep != null && !keep.Contains(i))
+                {
+                    _queuedAt.Remove(crop.Value);
+                    continue;
+                }
+                queued++;
+                _queuedAt[crop.Value] = at;
+                if (skipReplant)
+                {
+                    _skipReplant[crop.Value] = at;
+                }
+                _pending.Enqueue((player, crop, offer, lootAll));
+            }
+            int beyond = found.Count - queued;
+            if (_harvestLines < MaxDiagnosticLines && (queued > 0 || regrowing > 0 || notOffered > 0 || beyond > 0))
+            {
+                _harvestLines++;
+                string which = settings.HarvestAnyCrop ? "ripe crop(s)" : "ripe crop(s) of the same kind";
+                double areaMeters = HarvestRules.AreaMeters(settings.AreaSizeMeters);
+                Log.Info($"player {player.Value} harvested {triggerCrop.TemplateName}: {queued} more {which} in the {areaMeters:0.#} m square sent for harvest ({regrowing} regrowing, {notOffered} with no harvest offered, {beyond} beyond other terrain)");
+            }
+            SendPending();
+        });
     }
 
     /// <summary>The ripe planted crops around a harvested one that area harvest takes (not already queued), with their loot offers. Changes
     /// nothing: Seedling Warning counts them before the harvest happens.</summary>
-    private List<(EntityId Crop, uint Offer)> FindAround(EntityId trigger, EntityInfo triggerCrop, HarvestSettings settings, out int regrowing, out int notOffered)
+    private List<(EntityId Crop, uint Offer, Point3 At)> FindAround(EntityId trigger, EntityInfo triggerCrop, HarvestSettings settings, out int regrowing, out int notOffered)
     {
-        var takes = new List<(EntityId Crop, uint Offer)>();
+        var takes = new List<(EntityId Crop, uint Offer, Point3 At)>();
         regrowing = 0;
         notOffered = 0;
         double areaMeters = HarvestRules.AreaMeters(settings.AreaSizeMeters);
@@ -545,9 +595,68 @@ public sealed partial class PerennialCropsMod : Mod
                 regrowing++;
                 continue;
             }
-            takes.Add((candidate, offer.offerId));
+            takes.Add((candidate, offer.offerId, ToPoint(crop.Position)));
         }
         return takes;
+    }
+
+    // ---- Stop at Other Terrain (1.7.0) ----------------------------------------------------------------------------------------
+
+    // How many steps area harvest may wait for the ground query's budget before it takes the whole square, as before the setting.
+    private const int TerrainSteps = 60;
+
+    private sealed class TerrainJob(Point3 origin, IReadOnlyList<Point3> crops, double link, Action<IReadOnlyList<int>?> done)
+    {
+        public Point3 Origin { get; } = origin;
+        public IReadOnlyList<Point3> Crops { get; } = crops;
+        public double Link { get; } = link;
+        public Action<IReadOnlyList<int>?> Done { get; } = done;
+        public int Steps { get; set; }
+    }
+
+    private readonly List<TerrainJob> _terrainJobs = new List<TerrainJob>();
+
+    private static Point3 ToPoint(WorldPosition p) => new Point3(p.X, p.Y, p.Z);
+
+    /// <summary>Calls <paramref name="done"/> with the indexes of <paramref name="crops"/> reached from <paramref name="origin"/> without crossing
+    /// other terrain, now or over the next steps (the ground query has a budget per step); with null (every crop) when Stop at Other Terrain is
+    /// off, the ground can't be read, or it isn't read in time.</summary>
+    private void WithinTerrain(HarvestSettings settings, WorldPosition origin, IReadOnlyList<Point3> crops, double link, Action<IReadOnlyList<int>?> done)
+    {
+        if (!settings.StopAtOtherTerrain || crops.Count == 0 || !Capabilities.Is("queries.ground"))
+        {
+            done(null);
+            return;
+        }
+        var job = new TerrainJob(ToPoint(origin), crops, link, done);
+        if (!StepTerrain(job))
+        {
+            _terrainJobs.Add(job);
+        }
+    }
+
+    /// <summary>True once the job is done (its callback called).</summary>
+    private bool StepTerrain(TerrainJob job)
+    {
+        TerrainAnswer answer = HarvestTerrain.Reachable(job.Origin, job.Crops, job.Link, new ServerPlantingWorld(this, ""));
+        if (answer.Pending && ++job.Steps < TerrainSteps)
+        {
+            return false;
+        }
+        if (answer.Pending)
+        {
+            Log.Info($"area harvest: the ground wasn't read in time, so stop at other terrain didn't apply ({job.Crops.Count} crop(s) around)");
+        }
+        job.Done(answer.Pending || answer.Unjudged ? null : answer.Reached);
+        return true;
+    }
+
+    private void StepTerrainJobs()
+    {
+        if (_terrainJobs.Count > 0)
+        {
+            _terrainJobs.RemoveAll(StepTerrain);
+        }
     }
 
     private void SendPending()
@@ -637,7 +746,8 @@ public sealed partial class PerennialCropsMod : Mod
             return false;
         }
         long now = Environment.TickCount64;
-        _wildWatch[entity.Value] = new WildWatch(entity, template, via, now) { AcceptedAt = accepted ? now : null };
+        // The Mode at the loot decides (1.7.1): a planted crop looted in Replant or Off is removed as a one-shot crop.
+        _wildWatch[entity.Value] = new WildWatch(entity, template, via, now) { AcceptedAt = accepted ? now : null, RemovePlanted = RemovesAfterHarvest };
         return true;
     }
 
@@ -658,7 +768,8 @@ public sealed partial class PerennialCropsMod : Mod
                 watch.LastAnswer = planted;
             }
             bool empty = !gone && Ecs.Available && Ecs.TryGet(watch.Plant, out Ecs.InventoryEmptyState inventory) && inventory.isEmpty;
-            WildDecision decision = HarvestRules.DecideWild(gone, planted, empty, now - watch.Since, watch.AcceptedAt is long at ? now - at : (long?)null);
+            WildDecision decision = HarvestRules.DecideWild(gone, planted, empty, now - watch.Since, watch.AcceptedAt is long at ? now - at : (long?)null,
+                watch.RemovePlanted);
             if (decision == WildDecision.Wait)
             {
                 continue;
@@ -678,7 +789,10 @@ public sealed partial class PerennialCropsMod : Mod
                     WildLine(watch, $"Kiln couldn't tell planted from wild for {seconds:0.0} s: left alone (it refills)", warn: true);
                     break;
                 case WildDecision.NotLooted:
-                    WildLine(watch, $"wild, but its produce never left in {seconds:0.0} s: left alone");
+                    WildLine(watch, $"{(watch.LastAnswer == true ? "planted" : "wild")}, but its produce never left in {seconds:0.0} s: left alone");
+                    break;
+                case WildDecision.Remove when watch.LastAnswer == true:
+                    RemoveHarvested(watch, empty, seconds);
                     break;
                 case WildDecision.Remove:
                     try
@@ -887,6 +1001,9 @@ public sealed partial class PerennialCropsMod : Mod
         public long? AcceptedAt { get; set; }
 
         public bool? LastAnswer { get; set; }
+
+        /// <summary>Looted in Replant or Off mode (1.7.1): a planted one is removed too.</summary>
+        public bool RemovePlanted { get; init; }
     }
 
     // ---- area harvest of plants harvested with a hit -----------------------------------------------------------------------
@@ -966,7 +1083,7 @@ public sealed partial class PerennialCropsMod : Mod
         {
             return;
         }
-        var plants = new List<(EntityId Root, EntityId Target)>();
+        var plants = new List<(EntityId Root, EntityId Target, Point3 At)>();
         bool planted = false;
         foreach (EntityId candidate in found.Entities)
         {
@@ -990,7 +1107,7 @@ public sealed partial class PerennialCropsMod : Mod
             if (target.TemplateName == stage && !_hitAt.ContainsKey(target.Target.Value)
                 && HarvestRules.TakesHit(harvestedInfo.TemplateName, stage, _hitStages, settings.HarvestAnyCrop, settings.HitPlants, settings.FellTrees))
             {
-                plants.Add((candidate, target.Target));
+                plants.Add((candidate, target.Target, ToPoint(info.Position)));
             }
         }
         if (!planted)
@@ -998,20 +1115,28 @@ public sealed partial class PerennialCropsMod : Mod
             // A wild plant of the same kind: area harvest is for planted ones only.
             return;
         }
-        int queued = 0;
-        foreach ((EntityId root, EntityId target) in plants)
+        double link = _hitStages.TryGetValue(harvestedInfo.TemplateName!, out bool tree) && tree ? HarvestTerrain.TreeLinkMeters : HarvestTerrain.CropLinkMeters;
+        WithinTerrain(settings, center, plants.Select(p => p.At).ToList(), link, kept =>
         {
-            if (_hitPending.Enqueue(player.Value, root.Value, target.Value))
+            var keep = kept == null ? null : new HashSet<int>(kept);
+            int queued = 0;
+            for (int i = 0; i < plants.Count; i++)
             {
-                queued++;
+                // Terrain checks can span ticks. Another harvest may have dispatched this target meanwhile.
+                var plant = plants[i];
+                if ((keep == null || keep.Contains(i)) && !_hitAt.ContainsKey(plant.Target.Value)
+                    && _hitPending.Enqueue(player.Value, plant.Root.Value, plant.Target.Value))
+                {
+                    queued++;
+                }
             }
-        }
-        if (_hitLines < MaxDiagnosticLines)
-        {
-            _hitLines++;
-            string which = settings.HarvestAnyCrop ? "ripe planted plant(s)" : "ripe planted plant(s) of the same kind";
-            Log.Info($"player {player.Value} harvested {harvestedInfo.TemplateName}: {queued} more {which} in the {areaMeters:0.#} m square sent for a harvesting hit");
-        }
+            if (_hitLines < MaxDiagnosticLines)
+            {
+                _hitLines++;
+                string which = settings.HarvestAnyCrop ? "ripe planted plant(s)" : "ripe planted plant(s) of the same kind";
+                Log.Info($"player {player.Value} harvested {harvestedInfo.TemplateName}: {queued} more {which} in the {areaMeters:0.#} m square queued for a harvesting hit ({plants.Count - (keep?.Count ?? plants.Count)} beyond other terrain)");
+            }
+        });
     }
 
     private void SendHit(uint player, uint root)
@@ -1100,7 +1225,7 @@ public sealed partial class PerennialCropsMod : Mod
     private readonly Dictionary<string, float> _shownValues = new();
 
     /// <summary>Runs on the render thread: reads the settings' current values and posts every change to the tick thread, which writes the file.
-    /// Every setting of Kiln's settings page shows here; one that doesn't apply with the current choices gets a muted line under it.</summary>
+    /// Every setting of Kiln's settings page shows here; one that doesn't apply with the current choices is greyed, under its group's muted "Applies" line.</summary>
     private void DrawWindow(UiDraw ui)
     {
         if (ui.KeyPressed(UiKey.Escape, claim: true))
@@ -1108,7 +1233,8 @@ public sealed partial class PerennialCropsMod : Mod
             _window?.Hide();
             return;
         }
-        CropSettings? crops = _crops?.Value;
+        // The file's values: a [RequiresRestart] setting keeps its running value until the next start, so the window showed the old one (1.7.0).
+        CropSettings? crops = _fileCrops ?? _crops?.Value;
         HarvestSettings? harvest = _harvest?.Value;
         if (crops == null || harvest == null)
         {
@@ -1118,6 +1244,22 @@ public sealed partial class PerennialCropsMod : Mod
         {
             ui.TextWrapped("Kiln's widgets are not available here. The same settings are in the Kiln menu.");
             return;
+        }
+
+        // A crop change waiting for a restart, at the top of the window over both columns (1.7.0). Kiln can't change a mod window's title
+        // while it is open (UiWindow.Retitle is Kiln's own), which would have been the place.
+        bool differs = _bootCrops != null && !SameCrops(_bootCrops, crops, _modeLive);
+        if (_crops?.ServerValues.Count > 0 && (_serverCropsDiffer || differs))
+        {
+            ui.Text(new Color(255, 190, 80, 255), "Server Uses Other Crop Settings");
+            ui.Tooltip("The server started with other crop settings than this game, which shows the ones it started with. Crops can look or regrow wrongly here. Leave the server, set the same crop settings as the server's, then restart the game.");
+        }
+        else if (differs)
+        {
+            ui.Text(new Color(255, 190, 80, 255), "Restart the Game to Apply Some Changes");
+            ui.Tooltip(_modeLive
+                ? "Sync Growth Time, Growth Time and Hide While Regrowing apply at the next start of the game."
+                : "Mode to or from Regrow, Sync Growth Time, Growth Time, Regrowth Time and Hide While Regrowing apply at the next start of the game.");
         }
 
         // Two columns since 1.4.6: the crop, harvest and replanting settings on the left, Area Planting on the right. Each column scrolls on its
@@ -1147,107 +1289,107 @@ public sealed partial class PerennialCropsMod : Mod
         // Joined to a Kiln server: its crop and harvest settings run here and can't be changed (they are [Synced]).
         bool serverCrops = _crops?.ServerValues.Count > 0;
         bool serverHarvest = _harvest?.ServerValues.Count > 0;
+        _sliderLabelWidth = WidestLabel(ui, "Regrowth Time", "Confirm Window", "Growth Time", "Harvest Area Size");
         ui.SectionDivider("Crops");
         if (serverCrops)
         {
             ServerNote(ui);
         }
-        Toggle(ui, _crops, "enabled", "Mod Enabled", crops.Enabled, "Off: every crop is the game's own again and area harvest is off.");
-        bool regrow = crops.CropsRegrow;
-        Toggle(ui, _crops, "cropsRegrow", "Crops Regrow", regrow, "Planted crops keep producing after harvest. Off: crops are used up when harvested and need replanting, as in the game. Area harvest still works.");
+        // Mod Enabled is left to Kiln's menu (1.6.3): turning the mod off there does the same.
+        int cropMode = Choice(ui, _crops, "mode", null, (int)crops.Mode, CropModeLabels,
+            "What happens to a planted crop when you harvest it.\nRegrow: it stays and produces again after Regrowth Time. No seedling used.\n"
+            + "Replant: it is used up, and one of its seedlings is planted in its spot for you.\nOff: it is used up, as in the game.\n"
+            + "Switching applies at once. Area harvest works in every mode.");
+        if (cropMode != (int)crops.Mode)
+        {
+            Change(_crops, "mode", (CropMode)cropMode);
+        }
+        bool regrow = (CropMode)cropMode == CropMode.Regrow;
+        bool replant = (CropMode)cropMode == CropMode.Replant;
+        // Settings for every Mode first, then each group that only applies sometimes, led by its "Applies" line and greyed while it
+        // doesn't apply (1.7.0): with the line under the group, Seedling Warning read as a Regrow setting.
         bool sync = crops.SyncGrowthTime;
         Toggle(ui, _crops, "syncGrowthTime", "Sync Growth Time", sync, "Every planted crop and tree takes Growth Time to ripen. Off: each keeps the game's own growth time.");
-        TimeSlider(ui, _crops, "growthSeconds", "Growth Time", crops.GrowthSeconds, "From planting to ripe, before soil and world growth speed.");
-        if (!sync)
+        Hint(ui, "Applies with Sync Growth Time On");
+        TimeSlider(ui, _crops, "growthSeconds", "Growth Time", crops.GrowthSeconds, "From planting to ripe, before soil and world growth speed.", inactive: !sync);
+        Hint(ui, "Applies in Regrow Mode");
+        TimeSlider(ui, _crops, "regrowthSeconds", "Regrowth Time", crops.RegrowthSeconds, "How long a harvested crop takes to produce again.", inactive: !regrow);
+        Toggle(ui, _crops, "hideWhileRegrowing", "Hide While Regrowing", crops.HideWhileRegrowing, "A harvested crop hides its ripe model until it has produce again.", inactive: !regrow);
+        Hint(ui, "Applies in Replant Mode");
+        if (_planting?.Value is PlantingSettings ownPlanting)
         {
-            ui.TextDisabled("Applies With Sync Growth Time On");
+            Toggle(ui, _planting, "holdToSkipReplant", "Hold to Skip Replant", ownPlanting.HoldToSkipReplant,
+                "Hold Interact on a ripe crop to harvest it, and the ones Area Harvest takes, without replanting.", inactive: !replant);
         }
-        TimeSlider(ui, _crops, "regrowthSeconds", "Regrowth Time", crops.RegrowthSeconds, "How long a harvested crop takes to produce again.");
-        Toggle(ui, _crops, "hideWhileRegrowing", "Hide While Regrowing", crops.HideWhileRegrowing, "A harvested crop hides its ripe model until it has produce again.");
-        if (!regrow)
-        {
-            ui.TextDisabled("Applies With Crops Regrow On");
-        }
-        bool differs = _bootCrops != null && !SameCrops(_bootCrops, crops);
-        if (serverCrops && (_serverCropsDiffer || differs))
-        {
-            ui.Text(new Color(255, 190, 80, 255), "Server Uses Other Crop Settings");
-            ui.Tooltip("The server started with other crop settings than this game, which shows the ones it started with. Crops can look or regrow wrongly here. Leave the server, set the same crop settings as the server's, then restart the game.");
-        }
-        else if (differs)
-        {
-            ui.Text(new Color(255, 190, 80, 255), "Restart The Game To Apply");
-        }
-
-        ui.SectionDivider("Harvest");
+        Toggle(ui, _harvest, "seedlingWarning", "Seedling Warning", harvest.SeedlingWarning, "Harvesting a crop by hand when you lack the seedlings to replant all it would take (area harvest included) is refused once with a warning. Harvest it again to go ahead.", inactive: !replant);
+        Hint(ui, "Applies with Seedling Warning On");
+        Slider(ui, _harvest, "confirmSeconds", "Confirm Window", harvest.ConfirmSeconds, HarvestSettings.MinConfirmSeconds, HarvestSettings.MaxConfirmSeconds, 1f, "%.0f s",
+            v => (int)Math.Round(v), "How long after a Seedling Warning harvesting the same crop again goes ahead.", inactive: !replant || !harvest.SeedlingWarning);
+        ui.SectionDivider("Area Harvest");
         if (serverHarvest)
         {
             ServerNote(ui);
         }
-        Toggle(ui, _harvest, "areaHarvest", "Area Harvest", harvest.AreaHarvest, "Harvesting a planted crop by hand also harvests the ripe ones around it. On a server, the server's setting applies.");
-        Toggle(ui, _harvest, "harvestAnyCrop", "Harvest Any Crop", harvest.HarvestAnyCrop, "Off: only crops of the kind you harvested.");
+        // One control for Area Harvest and Harvest Any Crop (1.6.2): both keys stay in the file, Off keeps Harvest Any Crop as it was.
+        int areaHarvest = !harvest.AreaHarvest ? 0 : harvest.HarvestAnyCrop ? 2 : 1;
+        int pickedHarvest = Choice(ui, _harvest, "areaHarvest", null, areaHarvest, AreaHarvestLabels,
+            "Harvesting a planted crop by hand also harvests the ripe ones around it.\nSame Kind: only crops of the kind you harvested.\nAny Crop: every ripe planted crop around.");
+        if (pickedHarvest != areaHarvest)
+        {
+            Change(_harvest, "areaHarvest", pickedHarvest != 0);
+            if (pickedHarvest != 0)
+            {
+                Change(_harvest, "harvestAnyCrop", pickedHarvest == 2);
+            }
+        }
         Toggle(ui, _harvest, "hitPlants", "Hit Plants (Experimental)", harvest.HitPlants, "Harvesting a planted Aloe, cactus, yucca, bush or bamboo with a hit also hits the ripe ones around it.");
         Toggle(ui, _harvest, "fellTrees", "Fell Trees (Experimental)", harvest.FellTrees, "Felling a planted tree also fells the grown planted trees around it.");
         Toggle(ui, _harvest, "protectGrowingCrops", "Protect Growing Crops", harvest.ProtectGrowingCrops, "Other mods (Kiln Auto Loot, area harvest mods) can't harvest a planted crop before it is ripe, which would destroy it. Your own hand harvest still can.");
+        Toggle(ui, _harvest, "stopAtOtherTerrain", "Stop at Other Terrain", harvest.StopAtOtherTerrain, "Area harvest stops where the ground changes (other soil, rock, a drop), so only the field you harvest in is taken, not one beyond it.", inactive: !harvest.AreaHarvest);
         Slider(ui, _harvest, "areaSizeMeters", "Harvest Area Size", (float)HarvestRules.AreaMeters(harvest.AreaSizeMeters),
             (float)HarvestRules.MinAreaMeters, (float)HarvestRules.MaxAreaMeters, 1f, "%.0f m", v => (double)v, "Side length of the square around the crop you harvest.");
-
-        ui.SectionDivider("Replanting");
-        if (serverHarvest)
-        {
-            ServerNote(ui);
-        }
-        Toggle(ui, _harvest, "autoReplant", "Auto Replant", harvest.AutoReplant, "With Crops Regrow off: a harvested crop is replanted in its spot with one of its seedlings, from your backpack first, then from the sources under Seedlings. No seedling: the spot stays empty.");
-        Toggle(ui, _harvest, "seedlingWarning", "Seedling Warning", harvest.SeedlingWarning, "Harvesting a crop by hand when you lack the seedlings to replant all it would take (area harvest included) is refused once with a warning. Harvest it again to go ahead.");
-        Slider(ui, _harvest, "confirmSeconds", "Confirm Window", harvest.ConfirmSeconds, HarvestSettings.MinConfirmSeconds, HarvestSettings.MaxConfirmSeconds, 1f, "%.0f s",
-            v => (int)Math.Round(v), "How long after a Seedling Warning harvesting the same crop again goes ahead.");
-        if (!harvest.SeedlingWarning)
-        {
-            ui.TextDisabled("Applies With Seedling Warning On");
-        }
-        if (_bootCrops?.CropsRegrow != false)
-        {
-            ui.TextDisabled(crops.CropsRegrow ? "Applies With Crops Regrow Off" : "Starts After A Restart");
-        }
 
         ui.SectionDivider("Debug");
         Toggle(ui, _harvest, "debugMode", "Debug Mode", harvest.DebugMode, "Writes the seedling counts behind each Seedling Toast and Area Planting payment to kiln.log.");
     }
+
+    // The caption of a group that applies only with some choices: always shown, so the layout doesn't move; the greyed rows say it doesn't apply.
+    private static void Hint(UiDraw ui, string text)
+    {
+        ui.Spacing();
+        ui.TextDisabled(text);
+    }
+
+    private static readonly string[] CropModeLabels = { "Regrow", "Replant", "Off" };
+    private static readonly string[] AreaHarvestLabels = { "Off", "Same Kind", "Any Crop" };
+    private static readonly string[] AreaPlantingLabels = { "Off", "Grid", "Row", "Fill Plot" };
+    private static readonly string[] SeedlingSourceLabels = { "Off", "Base Storage", "Linked Chests" };
 
     private static readonly string[] PlantingModeLabels = { "Grid", "Row", "Fill Plot" };
 
     /// <summary>Area Planting: the player's own settings (each player's game keeps its own).</summary>
     private void DrawPlanting(UiDraw ui, PlantingSettings planting)
     {
-        ui.SectionDivider("Planting");
-        Toggle(ui, _planting, "areaPlanting", "Area Planting", planting.AreaPlanting, "Planting a seedling by hand also plants the spots around it, with seedlings from your backpack.");
+        _sliderLabelWidth = WidestLabel(ui, "Grid Width", "Grid Length", "Row Length", "Max Plants", "Crop Spacing", "Tree Spacing");
+        ui.SectionDivider("Area Planting");
+        // One control for Area Planting and its Mode (1.6.2): both keys stay in the file, so Off keeps the pattern and Toggle Area Planting brings it back.
         int mode = Math.Clamp((int)planting.PlantingMode, 0, PlantingModeLabels.Length - 1);
-        if (ui.Dropdown("Mode", ref mode, PlantingModeLabels, Compact))
+        int areaPlanting = planting.AreaPlanting ? mode + 1 : 0;
+        int pickedPlanting = Choice(ui, _planting, "areaPlanting", null, areaPlanting, AreaPlantingLabels,
+            "Planting a seedling by hand also plants the spots around it.\nGrid: Grid Width x Grid Length around the seedling.\nRow: Row Length the way you look.\n"
+            + "Fill Plot: the connected spots of the same soil, up to Max Plants.");
+        if (pickedPlanting != areaPlanting)
         {
-            Change(_planting, "plantingMode", (PlantingMode)mode);
+            Change(_planting, "areaPlanting", pickedPlanting != 0);
+            if (pickedPlanting != 0)
+            {
+                mode = pickedPlanting - 1;
+                Change(_planting, "plantingMode", (PlantingMode)mode);
+            }
         }
-        ui.Tooltip("Grid: Grid Width x Grid Length around the seedling. Row: Row Length the way you look. Fill Plot: the connected spots of the same soil, up to Max Plants.");
         PlantingMode current = (PlantingMode)mode;
-        Slider(ui, _planting, "gridWidth", "Grid Width", planting.GridWidth, AreaPlanner.MinSide, AreaPlanner.MaxSide, 1f, "%.0f",
-            v => (int)Math.Round(v), "Spots across, the planted seedling in the middle.");
-        Slider(ui, _planting, "gridLength", "Grid Length", planting.GridLength, AreaPlanner.MinSide, AreaPlanner.MaxSide, 1f, "%.0f",
-            v => (int)Math.Round(v), "Spots along the way you look, the planted seedling in the middle.");
-        if (current != PlantingMode.Grid)
-        {
-            ui.TextDisabled("Applies In Grid Mode");
-        }
-        Slider(ui, _planting, "rowLength", "Row Length", planting.RowLength, AreaPlanner.MinRow, AreaPlanner.MaxRow, 1f, "%.0f",
-            v => (int)Math.Round(v), "Spots in the row, the planted seedling first.");
-        if (current != PlantingMode.Row)
-        {
-            ui.TextDisabled("Applies In Row Mode");
-        }
-        Slider(ui, _planting, "maxPlants", "Max Plants", planting.MaxPlants, AreaPlanner.MinPlants, AreaPlanner.MaxPlantsLimit, 1f, "%.0f",
-            v => (int)Math.Round(v), "The most seedlings Fill Plot plants at once.");
-        if (current != PlantingMode.FillPlot)
-        {
-            ui.TextDisabled("Applies In Fill Plot Mode");
-        }
+        bool plantingOn = pickedPlanting != 0;
+        // Settings for every pattern first, then each pattern's own, led by its "Applies" line and greyed while it doesn't apply (1.7.0).
         Slider(ui, _planting, "cropSpacing", "Crop Spacing", (float)AreaPlanner.ClampSpacing(planting.CropSpacing), (float)AreaPlanner.MinSpacing,
             (float)AreaPlanner.MaxSpacing, (float)AreaPlanner.SpacingStep, "%.2f m", v => AreaPlanner.ClampSpacing(v), "Distance between planted crops.");
         Slider(ui, _planting, "treeSpacing", "Tree Spacing", (float)AreaPlanner.ClampSpacing(planting.TreeSpacing), (float)AreaPlanner.MinSpacing,
@@ -1259,46 +1401,135 @@ public sealed partial class PerennialCropsMod : Mod
             ui.TextDisabled("Spacing Below 0.75 m Uses 0.75 m");
         }
         Toggle(ui, _planting, "sameSoilOnly", "Same Soil Only", planting.SameSoilOnly, "Plants only on the soil the seedling you planted stands on.");
-        Toggle(ui, _planting, "stopAtOtherTerrain", "Stop at Other Terrain", planting.StopAtOtherTerrain, "Grid and Row stop where the ground changes (other soil, rock, a drop), so only the field you aim at is planted, not one beyond it.");
-        if (current == PlantingMode.FillPlot)
-        {
-            ui.TextDisabled("Applies In Grid and Row Modes");
-        }
         Toggle(ui, _planting, "snapToRows", "Snap To Rows", planting.SnapToRows, "Aiming next to a planted crop lines the pattern, and the seedling you plant, up with its rows.");
         Toggle(ui, _planting, "showPreview", "Show Preview", planting.ShowPreview, "Marks the spots on the ground while you hold a seedling: green planted, yellow beyond your seedlings, red blocked.");
+        bool grid = plantingOn && current == PlantingMode.Grid;
+        bool row = plantingOn && current == PlantingMode.Row;
+        bool fill = plantingOn && current == PlantingMode.FillPlot;
+        Hint(ui, "Applies in Grid Mode");
+        Slider(ui, _planting, "gridWidth", "Grid Width", planting.GridWidth, AreaPlanner.MinSide, AreaPlanner.MaxSide, 1f, "%.0f",
+            v => (int)Math.Round(v), "Spots across, the planted seedling in the middle.", inactive: !grid);
+        Slider(ui, _planting, "gridLength", "Grid Length", planting.GridLength, AreaPlanner.MinSide, AreaPlanner.MaxSide, 1f, "%.0f",
+            v => (int)Math.Round(v), "Spots along the way you look, the planted seedling in the middle.", inactive: !grid);
+        Hint(ui, "Applies in Row Mode");
+        Slider(ui, _planting, "rowLength", "Row Length", planting.RowLength, AreaPlanner.MinRow, AreaPlanner.MaxRow, 1f, "%.0f",
+            v => (int)Math.Round(v), "Spots in the row, the planted seedling first.", inactive: !row);
+        Hint(ui, "Applies in Grid and Row Modes");
+        Toggle(ui, _planting, "stopAtOtherTerrain", "Stop at Other Terrain", planting.StopAtOtherTerrain, "Grid and Row stop where the ground changes (other soil, rock, a drop), so only the field you aim at is planted, not one beyond it.", inactive: !grid && !row);
+        Hint(ui, "Applies in Fill Plot Mode");
+        Slider(ui, _planting, "maxPlants", "Max Plants", planting.MaxPlants, AreaPlanner.MinPlants, AreaPlanner.MaxPlantsLimit, 1f, "%.0f",
+            v => (int)Math.Round(v), "The most seedlings Fill Plot plants at once.", inactive: !fill);
 
         // Each player's own seedling sources, for Auto Replant and Area Planting alike (1.5.4: they had a pair each).
         ui.SectionDivider("Seedlings");
-        Toggle(ui, _planting, "plantFromBaseStorage", "From Base Storage", planting.PlantFromBaseStorage, "Auto Replant and Area Planting take your seedlings from the storage of the base you harvest or plant in when your backpack and linked chests run out.");
-        Toggle(ui, _planting, "plantFromLinkedChests", "From Linked Chests", planting.PlantFromLinkedChests, "With Streamlined Logistics: Auto Replant and Area Planting take your seedlings from your linked chests when your backpack runs out.");
-        Toggle(ui, _planting, "seedlingToasts", "Seedling Toasts", planting.SeedlingToasts, "After Auto Replant or Area Planting uses your seedlings, a notification says which, how many, and how many you have left.");
+        ui.TextDisabled("Sources After Your Backpack");
+        // One control for both sources (1.6.2): Linked Chests includes Base Storage.
+        int sources = planting.PlantFromLinkedChests ? 2 : planting.PlantFromBaseStorage ? 1 : 0;
+        int pickedSources = Choice(ui, _planting, "plantFromLinkedChests", null, sources, SeedlingSourceLabels,
+            "Where Replant mode and Area Planting look for seedlings once your backpack runs out.\nOff: your backpack only.\n"
+            + "Base Storage: then the storage of the base you harvest or plant in.\nLinked Chests: then your Streamlined Logistics linked chests, then base storage.");
+        if (pickedSources != sources)
+        {
+            Change(_planting, "plantFromLinkedChests", pickedSources == 2);
+            Change(_planting, "plantFromBaseStorage", pickedSources != 0);
+        }
+        Toggle(ui, _planting, "seedlingToasts", "Seedling Toasts", planting.SeedlingToasts, "After Replant mode or Area Planting uses your seedlings, a notification says which, how many, and how many you have left.");
     }
 
-    private void Toggle(UiDraw ui, ConfigFile? file, string key, string label, bool current, string tip)
+    private void Toggle(UiDraw ui, ConfigFile? file, string key, string label, bool current, string tip, bool inactive = false)
     {
         bool on = current;
-        if (ui.Toggle(label, ref on, OptionsFor(file, key)))
+        if (ui.Toggle(label, ref on, inactive ? CompactDisabled : OptionsFor(file, key)))
         {
             Change(file, key, on);
         }
         ui.Tooltip(tip);
     }
 
-    private void TimeSlider(UiDraw ui, ConfigFile? file, string key, string label, int current, string tip)
+    /// <summary>A multi-state switch: every choice in view as a row of buttons, the chosen one in the game's gold-trimmed stone, then the label.
+    /// Returns the index picked this frame, else <paramref name="current"/>; the caller writes the keys behind it.</summary>
+    private static int Choice(UiDraw ui, ConfigFile? file, string key, string? label, int current, string[] labels, string tip)
     {
+        bool disabled = file?.IsFromServer(key) == true;
+        int picked = current;
+        float scale = Math.Max(ui.Scale, 0.01f);
+        for (int i = 0; i < labels.Length; i++)
+        {
+            if (i > 0)
+            {
+                ui.SameLine(0f, 4f * scale);
+            }
+            // Each button fits its word (Width in UI units; 0 would make it at least 170).
+            float width = ui.MeasureText(labels[i], 0f).Width / scale + ChoicePadding;
+            var options = new UiWidgetOptions { Compact = true, Disabled = disabled, Width = width, Selected = i == current };
+            if (ui.ActionButton($"{labels[i]}##{key}.{i}", i == current ? UiButtonKind.Primary : UiButtonKind.Secondary, options) && i != current)
+            {
+                picked = i;
+            }
+            ui.Tooltip(tip);
+        }
+        // No label where the section's header already says what the choice is (1.6.3).
+        if (!string.IsNullOrEmpty(label))
+        {
+            ui.SameLine(0f, 10f * scale);
+            ui.Text(label);
+            ui.Tooltip(tip);
+        }
+        return picked;
+    }
+
+    private const float ChoicePadding = 36f;
+
+    private void TimeSlider(UiDraw ui, ConfigFile? file, string key, string label, int current, string tip, bool inactive = false)
+    {
+        SliderLabel(ui, label, tip);
         float value = Shown(key, current);
-        bool changed = ui.ValueSlider(label, ref value, TimeScale, 1f, "%.0f s", OptionsFor(file, key));
+        bool changed = ui.ValueSlider($"##{key}", ref value, TimeScale, 1f, "%.0f s", SliderOptionsFor(file, key, inactive));
         Commit(ui, file, key, changed, value, v => (int)Math.Round(v));
         ui.Tooltip(tip);
     }
 
     private void Slider(UiDraw ui, ConfigFile? file, string key, string label, float current, float min, float max, float step, string format,
-        Func<float, object> convert, string tip)
+        Func<float, object> convert, string tip, bool inactive = false)
     {
+        SliderLabel(ui, label, tip);
         float value = Shown(key, current);
-        bool changed = ui.ValueSlider(label, ref value, min, max, step, format, OptionsFor(file, key));
+        bool changed = ui.ValueSlider($"##{key}", ref value, min, max, step, format, SliderOptionsFor(file, key, inactive));
         Commit(ui, file, key, changed, value, convert);
         ui.Tooltip(tip);
+    }
+
+    // Sliders have their name on the left again (1.7.0; 1.6.3 put it after the value), padded to the column's widest slider name so every
+    // track starts and every value ends at the same x. The width (UI units) covers the slider and its value: Kiln gives the track what the
+    // padding and the widest value text ("86400 s", about 71 units) leave. Harvest Area Size (about 153 units) + the gap + 215 fits the
+    // left column at the default window size; wider pushes its value past the column's edge.
+    private const float SliderWidth = 215f;
+    private const float SliderLabelGap = 14f;
+    private static readonly UiWidgetOptions SliderCompact = new() { Compact = true, Width = SliderWidth };
+    private static readonly UiWidgetOptions SliderCompactDisabled = new() { Compact = true, Disabled = true, Width = SliderWidth };
+
+    // The widest slider name of the column being drawn, in pixels; set at the start of each column.
+    private float _sliderLabelWidth;
+
+    private static float WidestLabel(UiDraw ui, params string[] labels)
+    {
+        float widest = 0f;
+        foreach (string label in labels)
+        {
+            widest = Math.Max(widest, ui.MeasureText(label, 0f).Width);
+        }
+        return widest;
+    }
+
+    private static UiWidgetOptions SliderOptionsFor(ConfigFile? file, string key, bool inactive) =>
+        inactive || file?.IsFromServer(key) == true ? SliderCompactDisabled : SliderCompact;
+
+    private void SliderLabel(UiDraw ui, string label, string tip)
+    {
+        ui.Text(label);
+        ui.Tooltip(tip);
+        float padding = Math.Max(0f, _sliderLabelWidth - ui.MeasureText(label, 0f).Width);
+        ui.SameLine(0f, padding + SliderLabelGap * Math.Max(ui.Scale, 0.01f));
     }
 
     // The value shown: the one being dragged or sent, until the config holds it.
@@ -1374,6 +1605,74 @@ public sealed partial class PerennialCropsMod : Mod
         }
     }
 
+    private const string ModeMarker = "mode-merged";
+
+    /// <summary>1.6.2 replaced Crops Regrow (perennial-crops.json) and Auto Replant (perennial-crops-server.json) with Mode. Until it is migrated
+    /// (marker in the data folder), the mode the old keys give: Crops Regrow on (or missing) = Regrow, else Auto Replant on = Replant, else Off.
+    /// Kiln keeps the old keys in the files. Null once migrated, or when there is nothing to read.</summary>
+    private CropMode? OldMode(ConfigFile crops, ConfigFile harvest)
+    {
+        if (File.Exists(Path.Combine(Context.DataDirectory, ModeMarker)))
+        {
+            return null;
+        }
+        try
+        {
+            bool? regrow = ReadOldBool(crops.FilePath, "cropsRegrow");
+            if (regrow == null)
+            {
+                // A new install (no old key): the default Mode stays.
+                return null;
+            }
+            return regrow.Value ? CropMode.Regrow : ReadOldBool(harvest.FilePath, "autoReplant") == true ? CropMode.Replant : CropMode.Off;
+        }
+        catch (Exception error) when (error is IOException || error is JsonException || error is UnauthorizedAccessException)
+        {
+            Log.Warn($"the old Crops Regrow and Auto Replant could not be read ({error.Message}): Mode kept as it is");
+            return null;
+        }
+    }
+
+    private static bool? ReadOldBool(string path, string key)
+    {
+        if (!File.Exists(path))
+        {
+            return null;
+        }
+        var options = new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true };
+        using JsonDocument file = JsonDocument.Parse(File.ReadAllText(path), options);
+        return file.RootElement.TryGetProperty(key, out JsonElement value) && value.ValueKind is JsonValueKind.True or JsonValueKind.False
+            ? value.GetBoolean() : null;
+    }
+
+    /// <summary>Once per game: writes the Mode the old settings give (OnBoot already used it) and the marker.</summary>
+    private void MigrateMode()
+    {
+        if (_crops == null || _harvest == null)
+        {
+            return;
+        }
+        CropMode? old = OldMode(_crops, _harvest);
+        if (old is CropMode mode && _crops.Value.Mode != mode)
+        {
+            if (!_crops.TrySet("mode", mode, out string? error))
+            {
+                Log.Warn($"Mode not migrated: {error}");
+                return;
+            }
+            Log.Info($"Crops Regrow and Auto Replant merged into Mode (1.6.2): Mode {mode}");
+        }
+        try
+        {
+            Directory.CreateDirectory(Context.DataDirectory);
+            File.WriteAllText(Path.Combine(Context.DataDirectory, ModeMarker), "1.6.2");
+        }
+        catch (Exception error) when (error is IOException || error is UnauthorizedAccessException)
+        {
+            Log.Warn($"the Mode migration marker could not be written ({error.Message})");
+        }
+    }
+
     private void Change(ConfigFile? file, string key, object value)
     {
         if (file == null || file.IsFromServer(key))
@@ -1386,17 +1685,93 @@ public sealed partial class PerennialCropsMod : Mod
             {
                 Log.Warn($"{key} not saved: {error}");
             }
+            if (ReferenceEquals(file, _crops))
+            {
+                RefreshFileCrops();
+            }
         });
     }
 
-    private static bool SameCrops(CropSettings a, CropSettings b) =>
-        a.Enabled == b.Enabled && a.CropsRegrow == b.CropsRegrow && a.SyncGrowthTime == b.SyncGrowthTime && (!a.SyncGrowthTime || a.GrowthSeconds == b.GrowthSeconds)
-        && (!a.CropsRegrow || a.RegrowthSeconds == b.RegrowthSeconds && a.HideWhileRegrowing == b.HideWhileRegrowing);
+    // The crop settings as the file holds them, for the window (tick thread writes, render thread reads): a [RequiresRestart] setting keeps
+    // its running value until the next start, so _crops.Value still had the old one, the window showed it, and Sync Growth Time's
+    // change raised no restart notice (1.7.0).
+    private volatile CropSettings? _fileCrops;
+    private long _fileCropsAt;
+    private const long FileCropsMilliseconds = 250;
+
+    private void RefreshFileCrops()
+    {
+        if (_crops == null)
+        {
+            return;
+        }
+        CropSettings shown = Copy(_crops.Value);
+        try
+        {
+            foreach (ConfigEntry entry in _crops.Entries)
+            {
+                if (!entry.PendingRestart)
+                {
+                    continue;
+                }
+                string? text = Convert.ToString(entry.FileValue, CultureInfo.InvariantCulture);
+                switch (entry.Path)
+                {
+                    case "enabled" when bool.TryParse(text, out bool enabled):
+                        shown.Enabled = enabled;
+                        break;
+                    case "syncGrowthTime" when bool.TryParse(text, out bool sync):
+                        shown.SyncGrowthTime = sync;
+                        break;
+                    case "growthSeconds" when double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out double growth):
+                        shown.GrowthSeconds = (int)Math.Round(growth);
+                        break;
+                    case "regrowthSeconds" when double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out double regrowth):
+                        shown.RegrowthSeconds = (int)Math.Round(regrowth);
+                        break;
+                    case "hideWhileRegrowing" when bool.TryParse(text, out bool hide):
+                        shown.HideWhileRegrowing = hide;
+                        break;
+                }
+            }
+        }
+        catch (Exception error) when (error is InvalidOperationException || error is KilnUnavailableException)
+        {
+            // The running values, as before.
+        }
+        _fileCrops = shown;
+    }
+
+    /// <summary>Each step while the window is open: follows edits made elsewhere (Kiln's menu, the file).</summary>
+    private void StepFileCrops()
+    {
+        long now = Environment.TickCount64;
+        if (_window?.Open == true && now - _fileCropsAt >= FileCropsMilliseconds)
+        {
+            _fileCropsAt = now;
+            RefreshFileCrops();
+        }
+    }
+
+    /// <summary>Same crop changes in the game. <paramref name="modeLive"/> (a 1.7.1 plan): Mode and Regrowth Time switch while playing, and Hide
+    /// While Regrowing applies in every Mode. Otherwise (a plan from before 1.7.1, still running after a reload): Replant and Off share one
+    /// (crops used up), only Regrow differs.</summary>
+    private static bool SameCrops(CropSettings a, CropSettings b, bool modeLive)
+    {
+        bool same = a.Enabled == b.Enabled && a.SyncGrowthTime == b.SyncGrowthTime && (!a.SyncGrowthTime || a.GrowthSeconds == b.GrowthSeconds);
+        if (modeLive)
+        {
+            return same && a.HideWhileRegrowing == b.HideWhileRegrowing;
+        }
+        bool regrow = a.Mode == CropMode.Regrow;
+        return same && regrow == (b.Mode == CropMode.Regrow)
+            && (!regrow || a.RegrowthSeconds == b.RegrowthSeconds && a.HideWhileRegrowing == b.HideWhileRegrowing);
+    }
 
     private static CropSettings Copy(CropSettings s) => new CropSettings
     {
         Enabled = s.Enabled,
-        CropsRegrow = s.CropsRegrow,
+        Mode = s.Mode,
         SyncGrowthTime = s.SyncGrowthTime,
         GrowthSeconds = s.GrowthSeconds,
         RegrowthSeconds = s.RegrowthSeconds,
@@ -1431,5 +1806,11 @@ public sealed partial class PerennialCropsMod : Mod
 
         /// <summary>Their own verbs before the copy (null in a plan from 1.2.2 or older).</summary>
         public Dictionary<string, uint>? OwnVerbs { get; init; }
+
+        /// <summary>1.7.1: the crops were made perennial whatever Mode said, so Mode switches while playing (false in an older plan).</summary>
+        public bool AlwaysPerennial { get; init; }
+
+        /// <summary>1.7.1: the refilling ripe stages, for Regrowth Time while playing (null in an older plan).</summary>
+        public List<RefillWait>? RefillWaits { get; init; }
     }
 }

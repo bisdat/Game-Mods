@@ -2,8 +2,8 @@ using Kiln;
 
 namespace PerennialCrops;
 
-/// <summary>The crop settings: kiln config perennial-crops.json in the profile's config folder. They shape the game's data before it starts, so a
-/// change applies at the next start of the game. A player who joins needs the server's values: they are [Synced], so a joined Kiln game sees them
+/// <summary>The crop settings: kiln config perennial-crops.json in the profile's config folder. Most shape the game's data before it starts, so a
+/// change applies at the next start of the game; Mode and Regrowth Time apply at once (1.7.1). A player who joins needs the server's values: they are [Synced], so a joined Kiln game sees them
 /// (read-only), and the settings window warns when they differ from the ones this game started with.</summary>
 public sealed class CropSettings
 {
@@ -13,15 +13,15 @@ public sealed class CropSettings
 
     [Synced]
     [ConfigKey("enabled")]
-    [Comment("Mod Enabled. Planted crops keep producing after harvest. Off: every crop is the game's own again and area harvest is off. Applies at the next start of the game.")]
+    [Comment("Mod Enabled. Off: every crop is the game's own again and area harvest is off. Applies at the next start of the game.")]
     [RequiresRestart]
     public bool Enabled { get; set; } = true;
 
+    // Not [RequiresRestart] (1.7.1): the crops start perennial in every Mode and the running mod removes a harvested one outside Regrow.
     [Synced]
-    [ConfigKey("cropsRegrow")]
-    [Comment("Crops Regrow. Planted crops keep producing after harvest. Off: crops are used up when harvested and need replanting, as in the game, and area harvest still works. Applies at the next start of the game.")]
-    [RequiresRestart]
-    public bool CropsRegrow { get; set; } = true;
+    [ConfigKey("mode")]
+    [Comment("Mode. What happens to a planted crop when it is harvested. Regrow: it stays and produces again after Regrowth Time, no seedling used. Replant: it is used up and a seedling is planted in its spot for you. Off: it is used up, as in the game. Applies at once.")]
+    public CropMode Mode { get; set; } = CropMode.Regrow;
 
     [Synced]
     [ConfigKey("syncGrowthTime")]
@@ -38,16 +38,24 @@ public sealed class CropSettings
 
     [Synced]
     [ConfigKey("regrowthSeconds")]
-    [Comment("Regrowth Time (s). How long a harvested crop takes to produce again. Applies at the next start of the game.")]
+    // Not [RequiresRestart] (1.7.1): set on the ripe stages through Kiln's game data while playing.
+    [Comment("Regrowth Time (s). In Regrow mode, how long a harvested crop takes to produce again. Applies at once.")]
     [Range(MinSeconds, MaxSeconds)]
-    [RequiresRestart]
     public int RegrowthSeconds { get; set; } = DefaultSeconds;
 
     [Synced]
     [ConfigKey("hideWhileRegrowing")]
-    [Comment("Hide While Regrowing. A harvested crop hides its ripe model until it has produce again. Applies at the next start of the game.")]
+    [Comment("Hide While Regrowing. A harvested crop hides its ripe model until it has produce again (in Replant and Off, only the game's own perennials regrow). Applies at the next start of the game.")]
     [RequiresRestart]
     public bool HideWhileRegrowing { get; set; } = true;
+}
+
+/// <summary>What a harvest does to a planted crop. 1.6.2 replaced Crops Regrow (common) and Auto Replant (server) with it.</summary>
+public enum CropMode
+{
+    Regrow,
+    Replant,
+    Off,
 }
 
 /// <summary>Area Planting: each player's own choices (kiln config perennial-crops-client.json). A joined player's game sends them to the server,
@@ -55,7 +63,7 @@ public sealed class CropSettings
 public sealed class PlantingSettings
 {
     [ConfigKey("areaPlanting")]
-    [Comment("Area Planting. Planting a seedling by hand also plants the spots around it, with seedlings from your backpack.")]
+    [Comment("Area Planting (window: Area Planting Off). Planting a seedling by hand also plants the spots around it.")]
     public bool AreaPlanting { get; set; } = true;
 
     [ConfigKey("plantingMode")]
@@ -113,16 +121,20 @@ public sealed class PlantingSettings
     public bool ShowPreview { get; set; } = true;
 
     [ConfigKey("plantFromLinkedChests")]
-    [Comment("From Linked Chests (Seedlings). With Streamlined Logistics, Auto Replant and Area Planting take your seedlings from your linked chests when your backpack runs out.")]
+    [Comment("From Linked Chests (Seedlings, Sources: Linked Chests). With Streamlined Logistics, Replant mode and Area Planting take your seedlings from your linked chests when your backpack runs out, then from base storage (on here turns From Base Storage on too).")]
     public bool PlantFromLinkedChests { get; set; } = true;
 
     [ConfigKey("plantFromBaseStorage")]
-    [Comment("From Base Storage (Seedlings). Auto Replant and Area Planting take your seedlings from the storage of the base you harvest or plant in when your backpack and linked chests run out.")]
+    [Comment("From Base Storage (Seedlings, Sources: Base Storage). Replant mode and Area Planting take your seedlings from the storage of the base you harvest or plant in when your backpack and linked chests run out.")]
     public bool PlantFromBaseStorage { get; set; } = true;
 
     [ConfigKey("seedlingToasts")]
-    [Comment("Seedling Toasts. After Auto Replant or Area Planting uses your seedlings, a notification says which, how many, and how many you have left.")]
+    [Comment("Seedling Toasts. After Replant mode or Area Planting uses your seedlings, a notification says which, how many, and how many you have left.")]
     public bool SeedlingToasts { get; set; } = true;
+
+    [ConfigKey("holdToSkipReplant")]
+    [Comment("Hold to Skip Replant. In Replant mode, hold Interact on a ripe crop to harvest it, and the ones Area Harvest takes, without replanting.")]
+    public bool HoldToSkipReplant { get; set; } = true;
 }
 
 /// <summary>The area harvest settings: kiln config perennial-crops-server.json, used by the world's server (a dedicated server, or the game that
@@ -131,12 +143,12 @@ public sealed class HarvestSettings
 {
     [Synced]
     [ConfigKey("areaHarvest")]
-    [Comment("Area Harvest. Harvesting a planted crop by hand also harvests the ripe ones of the same kind around it.")]
+    [Comment("Area Harvest (window: Area Harvest Off). Harvesting a planted crop by hand also harvests the ripe ones of the same kind around it.")]
     public bool AreaHarvest { get; set; } = true;
 
     [Synced]
     [ConfigKey("harvestAnyCrop")]
-    [Comment("Harvest Any Crop. Area harvest takes every ripe planted crop around, whatever its kind.")]
+    [Comment("Harvest Any Crop (window: Area Harvest Any Crop). Area harvest takes every ripe planted crop around, whatever its kind.")]
     public bool HarvestAnyCrop { get; set; } = false;
 
     [Synced]
@@ -149,11 +161,6 @@ public sealed class HarvestSettings
     [Comment("Fell Trees (Experimental). Felling a planted tree also fells the grown planted trees of the same kind around it.")]
     public bool FellTrees { get; set; } = false;
 
-    [Synced]
-    [ConfigKey("autoReplant")]
-    [Comment("Auto Replant. With Crops Regrow off, a harvested planted crop is replanted in its spot with one of its seedlings, taken from the backpack of the player who harvested it. No seedling: the spot stays empty.")]
-    public bool AutoReplant { get; set; } = false;
-
     [ConfigKey("debugMode")]
     [Comment("Debug Mode. Writes the seedling counts behind each Seedling Toast and Area Planting payment to kiln.log (found before, used and left, by source).")]
     public bool DebugMode { get; set; } = false;
@@ -164,7 +171,7 @@ public sealed class HarvestSettings
 
     [Synced]
     [ConfigKey("seedlingWarning")]
-    [Comment("Seedling Warning. With Auto Replant on, harvesting a planted crop by hand when you lack the seedlings to replant all it would take (area harvest included) is refused once with a warning; harvest it again within Confirm Window to go ahead.")]
+    [Comment("Seedling Warning. In Replant mode, harvesting a planted crop by hand when you lack the seedlings to replant all it would take (area harvest included) is refused once with a warning; harvest it again within Confirm Window to go ahead.")]
     public bool SeedlingWarning { get; set; } = true;
 
     [Synced]
@@ -177,6 +184,11 @@ public sealed class HarvestSettings
     [ConfigKey("protectGrowingCrops")]
     [Comment("Protect Growing Crops. Other mods (Kiln Auto Loot, area harvest mods) can't harvest a planted crop before it is ripe, which would destroy it. Your own hand harvest still can.")]
     public bool ProtectGrowingCrops { get; set; } = true;
+
+    [Synced]
+    [ConfigKey("stopAtOtherTerrain")]
+    [Comment("Stop at Other Terrain. Area harvest stops where the ground changes (other soil, rock, a drop), so only the field you harvest in is taken, not one beyond it.")]
+    public bool StopAtOtherTerrain { get; set; } = true;
 
     [Synced]
     [ConfigKey("areaSizeMeters")]

@@ -8,8 +8,9 @@ using Kiln;
 namespace PerennialCrops;
 
 /// <summary>
-/// Auto Replant (Crops Regrow off): a planted crop's ripe stage is destroyed by the game when it is looted (by hand, by area harvest, by Kiln Auto
-/// Loot or any other injected loot), and the game's growth program then removes the crop's root on its own schedule (0.4 to 4 s seen). Kiln's
+/// Auto Replant (Mode Replant): a planted crop's ripe stage is destroyed when it is looted (by hand, by area harvest, by Kiln Auto Loot or any
+/// other injected loot): by the game for a one-shot crop, whose growth program then removes the crop's root on its own schedule (0.4 to 4 s seen),
+/// and since 1.7.1 by this mod for a crop it made perennial (stage and root, LiveMode.cs). Kiln's
 /// CropStageEvent says when a crop ripens: the mod notes its ripe stage, root, template, place and facing then, so a loot whose stage is already
 /// gone still finds them. At the loot it notes who looted and takes one of the crop's seedlings at once: from that player's backpack, else (Replant
 /// From Linked Chests) from Streamlined Logistics' linked chests. As soon as the ripe stage is gone it removes the root itself instead of waiting
@@ -149,12 +150,12 @@ public sealed partial class PerennialCropsMod
         _countItemResult = Context.Messages.On(CountItemResultMethod, OnCountItemResult);
         if (_seedlings.Count == 0)
         {
-            Log.Info(_bootCrops?.CropsRegrow != false
-                ? "auto replant can't run: Crops Regrow was on when the game started, so harvested crops regrow and no seedling is used"
-                : "auto replant can't run: the crop plan lists no crop with a seedling (Crops Regrow was off when the game started)");
+            Log.Info(!_modeLive && (_bootCrops == null || _bootCrops.Mode == CropMode.Regrow)
+                ? "auto replant can't run: Mode was Regrow when the game started (crop plan from before 1.7.1), so harvested crops regrow and no seedling is used"
+                : "auto replant can't run: the crop plan lists no crop with a seedling");
             return;
         }
-        Log.Info($"auto replant can run: {_seedlings.Count} crops have a seedling (Crops Regrow off)");
+        Log.Info($"auto replant can run: {_seedlings.Count} crops have a seedling (Mode {_bootCrops?.Mode} at start)");
     }
 
     private void StopReplanting()
@@ -176,7 +177,7 @@ public sealed partial class PerennialCropsMod
     /// <summary>Follows ripening crops (Kiln's CropStageEvent) while Auto Replant can run in a hosted world; the watch costs a walk every 8 steps.</summary>
     private void SyncCropWatch()
     {
-        bool wanted = _seedlings.Count > 0 && _harvest?.Value.AutoReplant == true && Lifecycle.IsServerRunning && Capabilities.Is(CropsCapability)
+        bool wanted = _seedlings.Count > 0 && ReplantMode && Lifecycle.IsServerRunning && Capabilities.Is(CropsCapability)
             && !_cropWatchFailed;
         if (Lifecycle.IsServerRunning)
         {
@@ -185,9 +186,9 @@ public sealed partial class PerennialCropsMod
             {
                 _cropWatchState = state;
                 HarvestSettings? s = _harvest?.Value;
-                Log.Info($"auto replant crop watch: {state}; Auto Replant {OnOff(s?.AutoReplant)}, seedling sources per player (Seedlings), "
-                    + $"Seedling Warning {OnOff(s?.SeedlingWarning)}; Crops Regrow at start "
-                    + $"{OnOff(_bootCrops?.CropsRegrow)}, {_seedlings.Count} crops with a seedling");
+                Log.Info($"auto replant crop watch: {state}; Mode {_crops?.Value.Mode}, seedling sources per player (Seedlings), "
+                    + $"Seedling Warning {OnOff(s?.SeedlingWarning)}; Mode at start "
+                    + $"{_bootCrops?.Mode}, {_seedlings.Count} crops with a seedling");
             }
         }
         if (!wanted)
@@ -217,11 +218,11 @@ public sealed partial class PerennialCropsMod
     {
         if (_seedlings.Count == 0)
         {
-            return "off (no crop with a seedling: Crops Regrow was on at start)";
+            return "off (no crop with a seedling in the crop plan)";
         }
-        if (_harvest?.Value.AutoReplant != true)
+        if (!ReplantMode)
         {
-            return "off (Auto Replant is off)";
+            return $"off (Mode is {_crops?.Value.Mode})";
         }
         if (!Capabilities.Is(CropsCapability))
         {
@@ -229,6 +230,9 @@ public sealed partial class PerennialCropsMod
         }
         return _cropWatchFailed ? "off (Kiln's crop events failed)" : "off";
     }
+
+    /// <summary>Mode is Replant now (the running value: a switch between Replant and Off applies at once).</summary>
+    private bool ReplantMode => _crops?.Value.Mode == CropMode.Replant;
 
     private static string OnOff(bool? value) => value == null ? "unknown" : value.Value ? "on" : "off";
 
@@ -275,6 +279,7 @@ public sealed partial class PerennialCropsMod
         _confirmUntil.Clear();
         _seedlingChecks.Clear();
         _reinjected.Clear();
+        ForgetSkipMarks();
         _replantLines = 0;
         _replanted = 0;
         _traceLines = 0;
@@ -327,7 +332,7 @@ public sealed partial class PerennialCropsMod
     private bool HoldsForSeedlings(LootEvent e)
     {
         HarvestSettings? settings = _harvest?.Value;
-        if (settings == null || !settings.AutoReplant || !settings.SeedlingWarning || _seedlings.Count == 0 || e.Host.Value == 0
+        if (settings == null || !ReplantMode || !settings.SeedlingWarning || _seedlings.Count == 0 || e.Host.Value == 0
             || !Capabilities.Is(CropsCapability) || !Capabilities.Is("kiln.spawn") || !Capabilities.Is(NoticesCapability) || !Items.Available)
         {
             return false;
@@ -418,7 +423,15 @@ public sealed partial class PerennialCropsMod
         {
             return Array.Empty<EntityId>();
         }
-        return FindAround(trigger, crop, settings, out _, out _).Select(found => found.Crop);
+        List<(EntityId Crop, uint Offer, Point3 At)> found = FindAround(trigger, crop, settings, out _, out _);
+        if (!settings.StopAtOtherTerrain || found.Count == 0 || !Capabilities.Is("queries.ground"))
+        {
+            return found.Select(f => f.Crop);
+        }
+        // Counted now, before the harvest: what the ground query can't answer this step counts (a warning too many rather than one missed).
+        TerrainAnswer answer = HarvestTerrain.Reachable(ToPoint(crop.Position), found.Select(f => f.At).ToList(), HarvestTerrain.CropLinkMeters,
+            new ServerPlantingWorld(this, ""));
+        return answer.Pending || answer.Unjudged ? found.Select(f => f.Crop) : answer.Reached.Select(i => found[i].Crop);
     }
 
     /// <summary>Streamlined Logistics' count: "id;count,count,..." (linked chests, in the order asked).</summary>
@@ -533,9 +546,9 @@ public sealed partial class PerennialCropsMod
         {
             return;
         }
-        string? off = _seedlings.Count == 0 ? "Crops Regrow was on at start, the crop regrows"
+        string? off = _seedlings.Count == 0 ? "no crop with a seedling in the crop plan"
             : settings == null ? "the harvest settings are not loaded"
-            : !settings.AutoReplant ? "Auto Replant is off"
+            : !ReplantMode ? $"Mode is {_crops?.Value.Mode}"
             : player.Value == 0 ? "no player looted it"
             : !Capabilities.Is(CropsCapability) ? $"Kiln's {CropsCapability} is not available"
             : !Capabilities.Is("kiln.spawn") ? "Kiln's kiln.spawn is not available"
@@ -623,6 +636,7 @@ public sealed partial class PerennialCropsMod
         SyncCropWatch();
         long now = Environment.TickCount64;
         StepSeedlingChecks(now);
+        StepSkipMarks(now);
         if (_replantWatch.Count == 0)
         {
             return;

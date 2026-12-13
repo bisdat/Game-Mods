@@ -123,6 +123,9 @@ Check(HarvestRules.DecideWild(false, null, true, 5_000, 5_000) == WildDecision.U
 Check(HarvestRules.DecideWild(false, null, false, 300, null) == WildDecision.Wait && HarvestRules.DecideWild(false, false, true, 300, null) == WildDecision.Remove,
     "unknown on the first step, wild on the next: removed");
 Check(HarvestRules.DecideWild(true, null, false, 0, null) == WildDecision.Gone, "gone already: nothing to do");
+Check(HarvestRules.DecideWild(false, true, true, 0, 0, removePlanted: true) == WildDecision.Remove, "1.7.1: planted and emptied in Replant or Off: removed");
+Check(HarvestRules.DecideWild(false, true, false, 100, 100, removePlanted: true) == WildDecision.Wait, "1.7.1: planted, produce not gone yet: wait");
+Check(HarvestRules.DecideWild(false, true, false, 10_000, null, removePlanted: true) == WildDecision.NotLooted, "1.7.1: planted, still full after 10 s: left alone");
 Check(!HarvestRules.AreaTakes(false) && HarvestRules.AreaTakes(true) && HarvestRules.AreaTakes(null), "area harvest: never a wild plant, planted or unknown taken");
 
 // Plants harvested with a hit: the 19 felled or chopped, 13 of them trees. Never the perennials (their ripe stage has a MiningNode next to the refill).
@@ -344,7 +347,15 @@ Check(!oneShot.Seedlings.ContainsKey("T6_Plant_Growth_Banana") && !oneShot.Seedl
 Check(oneShot.Seedlings.ContainsKey("T7_Plant_Growth_Artichoke"), "the artichoke (one-shot, random harvest) is replanted");
 Check(oneShot.Seedlings.GetValueOrDefault("T1_Plant_Growth_Corn") == "T1_Seedling_Grain_Corn", "corn is planted by T1_Seedling_Grain_Corn");
 Check(oneShot.Seedlings.Values.All(i => i.Contains("Seedling", StringComparison.Ordinal)), "every replant item is a seedling");
-Check(plan.Seedlings.Count == 0, "Crops Regrow on: no seedling lookup");
+// 1.7.1: the Regrow plan is the plan of every Mode, so it lists the same seedlings (the made perennials and the artichoke), and the refilling
+// ripe stages for Regrowth Time while playing.
+Check(plan.Seedlings.Count == 40 && plan.Seedlings.All(s => oneShot.Seedlings.GetValueOrDefault(s.Key) == s.Value),
+    $"1.7.1: the Regrow plan lists the same 40 replant seedlings (got {plan.Seedlings.Count})");
+Check(!plan.Seedlings.ContainsKey("T6_Plant_Growth_Banana"), "1.7.1: no replant seedling for a game perennial in the Regrow plan");
+Check(plan.RefillWaits.Count == plan.MadePerennial + plan.AlreadyPerennial, $"1.7.1: a wait time for every refilling ripe stage (got {plan.RefillWaits.Count})");
+Check(plan.RefillWaits.Count(w => w.GameSeconds is double g && g > 0) == plan.AlreadyPerennial, "1.7.1: the game's perennials keep their own regrowth for Replant and Off");
+Check(plan.RefillWaits.Where(w => w.GameSeconds == null).Select(w => w.TemplateName).OrderBy(n => n).SequenceEqual(plan.MadePerennialStages.OrderBy(n => n)),
+    "1.7.1: the made perennials have no game regrowth");
 CropPlan untouched = CropPlanner.Plan(Read, null, 600, true, regrow: false);
 Check(untouched.Patches.Count == 0, $"Crops Regrow and Sync Growth Time off: no template patched (got {untouched.Patches.Count})");
 
@@ -398,6 +409,16 @@ Check(AreaPlanner.Plan(hand, pattern, open, bumpy).Spots.All(s => s.State == Spo
 var crowded = new FakeWorld(_ => 50, _ => 41u, new Point3(101, 50, 200), new Point3(98.2, 50, 201.6));
 PlantingPlan snapped = AreaPlanner.Plan(new Point3(99.8, 50, 200.3), pattern, open, crowded);
 Check(snapped.Snapped && Math.Abs(snapped.Hand.X - 100) < 1e-9 && Math.Abs(snapped.Hand.Z - 200) < 1e-9, $"snap to rows: the aimed spot moves onto the crop's rows (got {snapped.Hand})");
+var edge = new FakeWorld(_ => 50, p => p.X < 100 ? 41u : 300u, new Point3(101, 50, 200))
+{
+    Voxel = p => p.X < 100 ? (ushort)0xab29 : (ushort)0xcd03
+};
+PlantingPlan boundary = AreaPlanner.Plan(new Point3(99.8, 50, 200.3), pattern, open, edge);
+Check(boundary.CursorMaterialAt(new Point3(100, 50, 200)) == 3, "cursor uses the destination voxel byte, not the aimed soil or 32-bit material ID");
+Check(boundary.CursorMaterialAt(new Point3(101, 50, 200)) == null, "moving onto a different row invalidates the cursor soil");
+Check(boundary.CursorMaterialAt(new Point3(100, 55, 200)) == null, "another floor cannot reuse cursor soil");
+Check(snapped.CursorMaterialAt(snapped.Hand) == null, "no packed voxel means no explicit cursor soil");
+Check(new GroundHit(50, 41, 0xff00).CursorMaterial == 0, "zero voxel material is explicit");
 Check(snapped.Spots.Count(s => s.State == SpotState.Occupied) == 1, "a spot with a crop is occupied");
 Check(!AreaPlanner.Plan(new Point3(99.8, 50, 200.3), pattern with { SnapToRows = false }, open, crowded).Snapped, "no snapping when off");
 PlantingPlan free = AreaPlanner.Plan(new Point3(99.8, 50, 200.3), pattern, open with { GridSnapping = false }, crowded);
@@ -467,6 +488,36 @@ foreach (int budget in new[] { int.MaxValue, 20 })
     Check(bedPlan.Spots.All(s => InBed(s.Position)), $"fill plot: nothing on the stone border{how}");
 }
 
+// Stop at Other Terrain for area harvest: two fields of crops 1 m apart, split by a 2 m rock strip, then a field with a 1.5 m step; only the crops
+// reached from the harvested one count, also when the ground query answers only 20 spots a step.
+var harvested = new Point3(100.25, 50, 200.25);
+List<Point3> FieldCrops(IEnumerable<double> xs, IEnumerable<double> zs, Func<double, double> height) =>
+    xs.SelectMany(x => zs.Select(z => new Point3(x, height(x), z))).Where(c => c.X != harvested.X || c.Z != harvested.Z).ToList();
+double[] fieldXs = { 98.25, 99.25, 100.25, 101.25, 102.25 };
+var splitCrops = FieldCrops(fieldXs, new[] { 198.25, 199.25, 200.25, 201.25, 202.25, 205.25, 206.25, 207.25 }, _ => 50);
+foreach (int budget in new[] { int.MaxValue, 20 })
+{
+    var rockStrip = new FakeWorld(_ => 50, p => p.Z > 203.0 && p.Z < 205.0 ? 3u : 41u) { Budget = budget };
+    TerrainAnswer split;
+    int steps = 0;
+    do
+    {
+        rockStrip.NextStep();
+        split = HarvestTerrain.Reachable(harvested, splitCrops, HarvestTerrain.CropLinkMeters, rockStrip);
+    }
+    while (split.Pending && ++steps < 200);
+    string how = budget == int.MaxValue ? "" : $" (20 rays a step, {steps + 1} steps)";
+    Check(!split.Pending && split.Reached.Count == 24 && split.Reached.All(i => splitCrops[i].Z < 203.0),
+        $"harvest stop at other terrain: only the field harvested in, not the one beyond the rock{how} (got {split.Reached.Count})");
+}
+var stepCrops = FieldCrops(new[] { 98.25, 99.25, 100.25, 101.25, 102.25, 103.25, 104.25 }, new[] { 199.25, 200.25, 201.25 }, x => x > 103.0 ? 51.5 : 50);
+TerrainAnswer stepped = HarvestTerrain.Reachable(harvested, stepCrops, HarvestTerrain.CropLinkMeters, new FakeWorld(p => p.X > 103.0 ? 51.5 : 50, _ => 41u));
+Check(stepped.Reached.Count == 14 && stepped.Reached.All(i => stepCrops[i].X < 103.0), $"harvest stop at other terrain: a 1.5 m step ends the field (got {stepped.Reached.Count})");
+var gentle = HarvestTerrain.Reachable(harvested, stepCrops, HarvestTerrain.CropLinkMeters, new FakeWorld(p => 50 + (p.X - 98) * 0.3, _ => 41u));
+Check(gentle.Reached.Count == stepCrops.Count, "harvest stop at other terrain: a field on a slope stays one field");
+var noGround = HarvestTerrain.Reachable(harvested, splitCrops, HarvestTerrain.CropLinkMeters, new FakeWorld(_ => 80, _ => 41u));
+Check(noGround.Unjudged && noGround.Reached.Count == splitCrops.Count, "harvest stop at other terrain: no ground under the harvested crop, every crop counts");
+
 // Seedling counts: a base storage chest Streamlined Logistics also counted as linked counts once.
 var linkedIds = SeedlingCount.ParseIds("1252, 1300");
 Check(linkedIds!.SetEquals(new uint[] { 1252, 1300 }) && SeedlingCount.ParseIds(null) == null && SeedlingCount.ParseIds("")!.Count == 0, "count-item's chest ids");
@@ -497,6 +548,7 @@ internal sealed class FakeWorld : IPlantingWorld
         _crops = crops;
     }
 
+    public Func<Point3, ushort>? Voxel { get; init; }
     public bool Knows => true;
 
     /// <summary>Ground answers a step, as Kiln's ray budget; answers already given are kept, as the mod's cache does.</summary>
@@ -519,7 +571,7 @@ internal sealed class FakeWorld : IPlantingWorld
         }
         var at = new Point3(x, 0, z);
         double y = _height(at);
-        GroundProbe probe = GroundProbe.Of(y <= fromY && y >= fromY - depth ? new GroundHit(y, _soil(at)) : null);
+        GroundProbe probe = GroundProbe.Of(y <= fromY && y >= fromY - depth ? new GroundHit(y, _soil(at), Voxel?.Invoke(at)) : null);
         _known[(x, z)] = probe;
         return probe;
     }
