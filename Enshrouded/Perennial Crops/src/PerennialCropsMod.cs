@@ -33,10 +33,7 @@ public sealed partial class PerennialCropsMod : Mod
     private const string TooManyPending = "Gameplay.Inject: too many pending requests";
     // Decision lines logged per world at Info; the rest go to Debug.
     private const int WildInfoLines = 40;
-    // Wild plants' verb: how often the area around each player is looked at, how far (half a side, m), and how many writes per look.
-    private const long VerbScanMilliseconds = 1_000;
     private const double VerbScanHalfMeters = 15.0;
-    private const int VerbWritesPerScan = 16;
     private const string OfferComponent = "InteractionOfferRuntime";
     private const long VerbMissingWarnMilliseconds = 60_000;
     private const string CropsCapability = "queries.crops";
@@ -74,7 +71,10 @@ public sealed partial class PerennialCropsMod : Mod
     // The made perennial stages' own verbs (the copied hazelnut offer carries the planted perennials' Repot): put back on wild plants.
     private Dictionary<string, uint> _ownVerbs = new Dictionary<string, uint>(StringComparer.Ordinal);
     private readonly HashSet<uint> _verbSettled = new HashSet<uint>();
-    private long _verbNextScan;
+    private readonly OfferScan<EntityId> _verbScan = new();
+    private readonly List<Point3> _verbPlayers = new();
+    private bool _scanLogged;
+    private bool _findFailed;
     private long? _verbMissingSince;
     private int _verbWritten;
     private bool? _verbReady;
@@ -311,10 +311,6 @@ public sealed partial class PerennialCropsMod : Mod
         {
             missing.Add("kiln.spawn (crop names)");
         }
-        if (!Capabilities.Is("queries.overlap_origins"))
-        {
-            missing.Add("queries.overlap_origins (crops in an area)");
-        }
         if (!Ecs.Available || !Ecs.Supports<Ecs.InteractionOfferRuntime>())
         {
             missing.Add("InteractionOfferRuntime (" + (Ecs.Available ? Ecs.WhyNot<Ecs.InteractionOfferRuntime>() : "kiln.world is off") + ")");
@@ -487,7 +483,10 @@ public sealed partial class PerennialCropsMod : Mod
         _wildWatch.Clear();
         _wildLines = 0;
         _verbSettled.Clear();
-        _verbNextScan = 0;
+        _verbScan.Clear();
+        _verbPlayers.Clear();
+        _scanLogged = false;
+        _findFailed = false;
         _verbLines = 0;
         _verbWritten = 0;
         _offerLines = 0;
@@ -564,24 +563,19 @@ public sealed partial class PerennialCropsMod : Mod
         notOffered = 0;
         double areaMeters = HarvestRules.AreaMeters(settings.AreaSizeMeters);
         WorldPosition center = triggerCrop.Position;
-        double half = areaMeters / 2.0;
-        EntityQueryResult found = Queries.EntitiesInBox(center, new WorldPosition(half, 1_000_000_000.0, half), trigger, Queries.MaxEntities);
-        if (!found.Ok)
-        {
-            return takes;
-        }
-        // More entities in the box than one query returns: look at every entity with an interaction instead.
-        IEnumerable<EntityId> candidates = found.Truncated ? Ecs.All<Ecs.InteractionOfferRuntime>() : found.Entities;
+        // A box overlap reads every transform before filtering, even with a small result limit.
+        // Only entities with an interaction offer can be looted.
+        IReadOnlyList<EntityId> candidates = FindCandidates(OfferComponent);
         bool knowsWild = CropsReady();
         foreach (EntityId candidate in candidates)
         {
-            if (candidate.Value == 0 || candidate == trigger || _queuedAt.ContainsKey(candidate.Value))
+            if (candidate.Value == 0 || candidate == trigger || _queuedAt.ContainsKey(candidate.Value)
+                || !InHarvestArea(candidate, center, areaMeters))
             {
                 continue;
             }
             EntityInfo? crop = Spawn.Inspect(candidate);
             if (crop == null || !HarvestRules.Takes(triggerCrop.TemplateName, crop.TemplateName, _perennialStages, settings.HarvestAnyCrop)
-                || !HarvestRules.InSquare(center.X, center.Z, crop.Position.X, crop.Position.Z, areaMeters)
                 || knowsWild && !HarvestRules.AreaTakes(Planted(candidate)))
             {
                 continue;
@@ -616,6 +610,28 @@ public sealed partial class PerennialCropsMod : Mod
     }
 
     private readonly List<TerrainJob> _terrainJobs = new List<TerrainJob>();
+
+    // World.Find walks component membership without reading every transform. Do not fall
+    // back to an unbounded overlap if the world is changing during the lookup.
+    private IReadOnlyList<EntityId> FindCandidates(string component)
+    {
+        try
+        {
+            return World.Find(component);
+        }
+        catch (Exception error) when (error is KilnUnavailableException or InvalidOperationException)
+        {
+            if (!_findFailed)
+            {
+                _findFailed = true;
+                Log.Warn($"crop search skipped: {component}: {error.Message}");
+            }
+            return Array.Empty<EntityId>();
+        }
+    }
+
+    private static bool InHarvestArea(EntityId id, WorldPosition center, double areaMeters) =>
+        World.Position(id) is WorldPosition at && HarvestRules.InSquare(center.X, center.Z, at.X, at.Z, areaMeters);
 
     private static Point3 ToPoint(WorldPosition p) => new Point3(p.X, p.Y, p.Z);
 
@@ -848,10 +864,6 @@ public sealed partial class PerennialCropsMod : Mod
         {
             missing.Add("kiln.players");
         }
-        if (!Capabilities.Is("queries.overlap_origins"))
-        {
-            missing.Add("queries.overlap_origins");
-        }
         if (missing.Count > 0)
         {
             // Kiln's world services come up a few seconds after the world: said once, and only when still missing after a minute.
@@ -878,62 +890,71 @@ public sealed partial class PerennialCropsMod : Mod
         {
             return;
         }
-        long now = Environment.TickCount64;
-        if (now < _verbNextScan)
+        if (!_verbScan.Due(Environment.TickCount64) || !CropsReady() || !VerbWriteReady())
         {
             return;
         }
-        _verbNextScan = now + VerbScanMilliseconds;
-        if (!CropsReady() || !VerbWriteReady())
-        {
-            return;
-        }
-        int started = 0;
+        _verbPlayers.Clear();
         foreach (Player player in Players.All)
         {
-            if (Players.PositionOf(player.Entity) is not WorldPosition center)
+            if (Players.PositionOf(player.Entity) is WorldPosition center)
             {
-                continue;
-            }
-            EntityQueryResult found = Queries.EntitiesInBox(center, new WorldPosition(VerbScanHalfMeters, VerbScanHalfMeters, VerbScanHalfMeters),
-                player.Entity, Queries.MaxEntities);
-            if (!found.Ok)
-            {
-                continue;
-            }
-            foreach (EntityId plant in found.Entities)
-            {
-                if (started >= VerbWritesPerScan)
-                {
-                    return;
-                }
-                if (plant.Value == 0 || _verbSettled.Contains(plant.Value))
-                {
-                    continue;
-                }
-                string? template = Spawn.Inspect(plant)?.TemplateName;
-                if (template == null || !_ownVerbs.TryGetValue(template, out uint own) || !Ecs.TryGet(plant, out Ecs.InteractionOfferRuntime offer))
-                {
-                    _verbSettled.Add(plant.Value);
-                    continue;
-                }
-                uint current = offer.defaultVerbId.value;
-                bool? planted = current == own ? null : Planted(plant);
-                if (current == own || planted == true)
-                {
-                    _verbSettled.Add(plant.Value);
-                    continue;
-                }
-                if (planted == null)
-                {
-                    // Kiln can't tell yet: asked again at the next look.
-                    continue;
-                }
-                _verbSettled.Add(plant.Value);
-                started++;
-                _ = RewriteVerb(plant, template, current, own);
+                _verbPlayers.Add(ToPoint(center));
             }
         }
+        if (_verbPlayers.Count == 0)
+        {
+            _verbScan.Start(Array.Empty<EntityId>());
+            return;
+        }
+        if (!_verbScan.Active)
+        {
+            var offers = FindCandidates(OfferComponent);
+            _verbScan.Start(offers);
+            if (!_scanLogged && offers.Count > 0)
+            {
+                _scanLogged = true;
+                Log.Info($"wild plants: {offers.Count} interaction offers shared across players, checking up to {OfferScan<EntityId>.PerStep} IDs per step");
+            }
+        }
+        _verbScan.Step(TryRestoreVerb);
+    }
+
+    private bool TryRestoreVerb(EntityId plant)
+    {
+        if (plant.IsNone || _verbSettled.Contains(plant.Value) || World.Position(plant) is not WorldPosition at
+            || !OfferRange.NearPlayer(_verbPlayers, ToPoint(at), VerbScanHalfMeters))
+        {
+            return false;
+        }
+        string? template = Spawn.Inspect(plant)?.TemplateName;
+        if (template == null || !_ownVerbs.TryGetValue(template, out uint own))
+        {
+            _verbSettled.Add(plant.Value);
+            return false;
+        }
+        if (!Ecs.TryGet(plant, out Ecs.InteractionOfferRuntime offer))
+        {
+            return false;
+        }
+        uint current = offer.defaultVerbId.value;
+        if (current == own)
+        {
+            _verbSettled.Add(plant.Value);
+            return false;
+        }
+        bool? planted = Planted(plant);
+        if (planted == null)
+        {
+            return false; // Unknown is never permission to change a planted crop. Retry next scan.
+        }
+        _verbSettled.Add(plant.Value);
+        if (planted.Value)
+        {
+            return false;
+        }
+        _ = RewriteVerb(plant, template, current, own);
+        return true;
     }
 
     private async System.Threading.Tasks.Task RewriteVerb(EntityId plant, string template, uint from, uint own)
@@ -1021,9 +1042,9 @@ public sealed partial class PerennialCropsMod : Mod
         {
             missing.Add("kiln.spawn (plant names)");
         }
-        if (!Capabilities.Is("queries.overlap_origins"))
+        if (!World.Available)
         {
-            missing.Add("queries.overlap_origins (plants in an area)");
+            missing.Add("kiln.world (growth roots)");
         }
         if (!Capabilities.Is(Harvesting.Capability))
         {
@@ -1098,22 +1119,21 @@ public sealed partial class PerennialCropsMod : Mod
     {
         double areaMeters = HarvestRules.AreaMeters(settings.AreaSizeMeters);
         WorldPosition center = harvestedInfo.Position;
-        double half = areaMeters / 2.0;
-        EntityQueryResult found = Queries.EntitiesInBox(center, new WorldPosition(half, 1_000_000_000.0, half), harvested, Queries.MaxEntities);
-        if (!found.Ok)
-        {
-            HitSeenLine($"{via} of {harvestedInfo.TemplateName} {harvested.Value} by player {player.Value}: the area query failed");
-            return;
-        }
+        // Kiln's crop index starts from DynamicUpgrade roots too. Keep TargetOf as the
+        // authority for planted status and ripeness, including a just-felled source.
+        IReadOnlyList<EntityId> roots = FindCandidates("DynamicUpgrade");
         var plants = new List<(EntityId Root, EntityId Target, Point3 At)>();
         // Kiln's crop answer for the stage itself: after the killing blow its root may no longer offer a hit, so TargetOf alone missed it.
         bool? plantedAnswer = Planted(harvested);
         bool planted = plantedAnswer == true;
-        foreach (EntityId candidate in found.Entities)
+        foreach (EntityId candidate in roots)
         {
-            EntityInfo? info = candidate.Value == 0 ? null : Spawn.Inspect(candidate);
-            if (info?.TemplateName == null || !_hitRoots.TryGetValue(info.TemplateName, out string? stage)
-                || !HarvestRules.InSquare(center.X, center.Z, info.Position.X, info.Position.Z, areaMeters))
+            if (candidate == harvested || !InHarvestArea(candidate, center, areaMeters))
+            {
+                continue;
+            }
+            EntityInfo? info = Spawn.Inspect(candidate);
+            if (info?.TemplateName == null || !_hitRoots.TryGetValue(info.TemplateName, out string? stage))
             {
                 continue;
             }

@@ -643,6 +643,48 @@ var stock = new (uint, int)[] { (1252, 932), (1400, 10) };
 Check(SeedlingCount.Outside(stock, linkedIds) == 10, "a chest both linked and in base storage is left out of the base count");
 Check(SeedlingCount.Outside(stock, null) == 942, "an older Streamlined Logistics (no ids): the base count as before");
 
+// A dense world must drain the snapshot without restarting at the first 4096 IDs.
+{
+    var scan = new OfferScan<int>();
+    int[] ids = Enumerable.Range(1, 25_001).ToArray();
+    var seen = new List<int>();
+    Check(scan.Due(0), "initial offer scan");
+    scan.Start(ids);
+    int steps = 0;
+    while (scan.Active && steps < 200)
+    {
+        int before = seen.Count;
+        if (scan.Due(steps * 16))
+        {
+            scan.Step(id => { seen.Add(id); return false; });
+        }
+        Check(seen.Count - before <= 256, "bounded offer checks per step");
+        steps++;
+    }
+    Check(steps == 98 && seen.SequenceEqual(ids), "large snapshot drains once across time windows");
+    Check(!scan.Due(1_600), "completed snapshot waits for next window");
+    scan.Clear();
+    Check(scan.Due(0), "new world starts immediately");
+    scan.Start(ids);
+    seen.Clear();
+    scan.Step(id => { seen.Add(id); return true; });
+    Check(seen.Count == 16 && !scan.Due(999), "at most 16 writes per second");
+    Check(scan.Due(1_000), "write budget renews");
+    scan.Step(id => { seen.Add(id); return true; });
+    Check(seen.SequenceEqual(ids.Take(32)), "resume after throttling without losing a plant");
+    scan.Clear();
+    Check(!scan.Active, "discard stale world IDs");
+
+    var centers = new List<Point3> { new(0, 0, 0), new(20, 0, 0) };
+    Check(OfferRange.NearPlayer(centers, new(15, 15, -15), 15), "overlapping player boxes include corners");
+    Check(OfferRange.NearPlayer(centers, new(35, 0, 0), 15), "second player's boundary");
+    Check(!OfferRange.NearPlayer(centers, new(20, 15.01, 0), 15), "wild scan respects height");
+    centers.Clear();
+    Check(!OfferRange.NearPlayer(centers, new(0, 0, 0), 15), "no players nearby");
+    Check(OfferRange.Contains(new(), new(1, 2, -1), 1, 2) && !OfferRange.Contains(new(), new(1, 2.01, -1), 1, 2),
+        "skip replant keeps the original two-metre vertical cutoff");
+}
+
 reader.StandardInput.Close();
 reader.WaitForExit(10_000);
 if (args.Contains("--report"))

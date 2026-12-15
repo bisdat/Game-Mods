@@ -473,3 +473,11 @@ Fuzen 14 Dec 2026: in live Mode (1.7.1 and later), harvesting the game's own per
 - **Changed in Regrow mode**: the game's perennials no longer hide while regrowing (the hide toggle is a boot patch and can't follow a live Mode). Hide While Regrowing applies to the 39 crops this mod makes perennial; its config comment says so.
 - 108 boot templates become 103.
 - Tests: no patch on any of the 5 game perennials, each still in `PerennialStages` and `RefillWaits`.
+
+## 1.7.6 (bisdat fork)
+
+- Kiln dev.33.5 charges a box query for every transform visited before it applies the box or the result limit. During world entry, 1.7.2 exceeded the soft 20,000-read budget before the first logged harvest. The periodic wild-plant check is the likely trigger.
+- Wild-plant checks now take one list of interaction offers for all players, inspect up to 256 IDs per step and resume after 16 writes per second. Positions and planted status are checked live. A very dense area may take several steps to finish updating Repot prompts.
+- Area harvest and Hold to Skip Replant start with interaction offers. Hit Plants and Fell Trees start with DynamicUpgrade roots. These searches still run synchronously at harvest time. The terrain, ripeness and duplicate-target checks remain in place.
+- Includes upstream changes through 1.7.5. Embervale Cultivation or Multi Planter disables Perennial Crops area planting, preview and Snap To Rows while loaded.
+- Test on a populated base after a fresh launch. Check the shared offer count in kiln.log, the component-read budget warning, planted versus wild Repot prompts, area harvest, felling and hold-to-skip in Replant mode.
