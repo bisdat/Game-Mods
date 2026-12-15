@@ -1,6 +1,12 @@
 ---
 lintDisable: [ MD041 ]
 ---
+## 1.7.6 (bisdat fork)
+
+```
+Wild plant checks now share one list across players and run in small batches. Area harvesting and felling search only relevant entities. Includes upstream changes through 1.7.5.
+```
+
 ## 1.7.2 (bisdat fork)
 
 ```

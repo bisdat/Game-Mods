@@ -139,20 +139,20 @@ public sealed partial class PerennialCropsMod
     /// <summary>The skippable crop nearest the spot, within <see cref="SkipSearchMeters"/> across (none when there is none).</summary>
     private EntityId FindSkippableCrop(WorldPosition at)
     {
-        EntityQueryResult found = Queries.EntitiesInBox(at, new WorldPosition(SkipSearchMeters, 2.0, SkipSearchMeters), EntityId.None, Queries.MaxEntities);
-        if (!found.Ok)
+        if (!Ecs.Available)
         {
             return EntityId.None;
         }
         EntityId best = EntityId.None;
         double bestDistance = double.MaxValue;
-        foreach (EntityId candidate in found.Entities)
+        foreach (EntityId candidate in FindCandidates(OfferComponent))
         {
-            if (Spawn.Inspect(candidate) is not EntityInfo info || !SkippableCrop(candidate))
+            if (World.Position(candidate) is not WorldPosition position
+                || !OfferRange.Contains(ToPoint(at), ToPoint(position), SkipSearchMeters, 2.0) || !SkippableCrop(candidate))
             {
                 continue;
             }
-            double distance = Distance(at, info.Position);
+            double distance = Distance(at, position);
             if (distance < bestDistance)
             {
                 best = candidate;

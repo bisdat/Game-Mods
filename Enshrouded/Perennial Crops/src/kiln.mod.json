@@ -1,7 +1,7 @@
 {
   "id": "perennial-crops",
   "name": "Perennial Crops",
-  "version": "1.7.5",
+  "version": "1.7.6",
   "description": "Planted crops keep producing after harvest, the way the game's own banana, coconut and coffee do, with one regrowth time and an optional shared growth time. Harvesting one also harvests the ripe ones of the same kind around it, planted trees and bushes included, and planting a seedling plants the spots around it. Shift+F6 opens the settings.",
   "authors": [
     "Fuzen777"
@@ -26,6 +26,14 @@
     "channel": "stable"
   },
   "changelog": [
+    {
+      "version": "1.7.6",
+      "date": "2026-12-15",
+      "notes": [
+        "Wild plant Repot checks share one list across players and examine up to 256 IDs per step.",
+        "Area harvest, Hold to Skip Replant and felling now search interaction offers or growth roots without scanning every entity position."
+      ]
+    },
     {
       "version": "1.7.5",
       "date": "2026-12-14",
