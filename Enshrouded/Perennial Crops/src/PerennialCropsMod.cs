@@ -502,6 +502,7 @@ public sealed partial class PerennialCropsMod : Mod
         SendPending();
         _hitPending.DispatchStep(SendHit);
         StepWildWatch();
+        StepUnseenHarvests();
         StepRefillWaits();
         ScanWildVerbs();
         StepReplant();
@@ -1051,29 +1052,49 @@ public sealed partial class PerennialCropsMod : Mod
             // Produce arrived from a plant: it was looted, whatever looted it (a mod moving the items itself posts no loot request).
             WatchWild(e.Source, "pickup", accepted: true);
         }
+        HitHarvested(e.Receiver, e.Source, "pickup");
+    }
+
+    /// <summary>A player's hit took a plant's or tree's last health (1.7.3): the felling or cutting itself, seen before any drop. In 1.7.2 the
+    /// pickup of the drops was the only trigger, and it never fired in game: a felled tree's logs and a cut bamboo's drops don't arrive as a
+    /// pickup from the planted stage.</summary>
+    [Subscribe]
+    private void OnDamaged(EntityDamagedEvent e)
+    {
+        if (!e.KillingBlow || e.IsWeakSpot || e.IsPlayer || e.Target.Value == 0 || !Lifecycle.IsServerRunning)
+        {
+            return;
+        }
+        EntityId player = e.OwnerPlayer.Value != 0 ? e.OwnerPlayer : e.Attacker;
+        HitHarvested(player, e.Target, "felling hit");
+    }
+
+    /// <summary>A planted plant or tree of a hit stage was harvested by <paramref name="player"/>: hits the ripe ones of the same kind around it.</summary>
+    private void HitHarvested(EntityId player, EntityId harvested, string via)
+    {
         HarvestSettings? settings = _harvest?.Value;
         if (settings == null || !settings.AreaHarvest || !settings.HitPlants && !settings.FellTrees || !Lifecycle.IsServerRunning
-            || e.Source.Value == 0 || e.Receiver.Value == 0 || _hitStages.Count == 0)
+            || harvested.Value == 0 || player.Value == 0 || _hitStages.Count == 0)
         {
             return;
         }
         long now = Environment.TickCount64;
         Expire(_hitAt, now);
-        if (_hitAt.ContainsKey(e.Source.Value))
+        if (_hitAt.ContainsKey(harvested.Value))
         {
             return;
         }
-        EntityInfo? source = HarvestRules.InspectHitSource(HitReady(), e.Source, Spawn.Inspect);
+        EntityInfo? source = HarvestRules.InspectHitSource(HitReady(), harvested, Spawn.Inspect);
         if (source?.TemplateName == null || !_hitStages.TryGetValue(source.TemplateName, out bool tree) || (tree ? !settings.FellTrees : !settings.HitPlants)
-            || !Players.IsPlayer(e.Receiver))
+            || !Players.IsPlayer(player))
         {
             return;
         }
-        _hitAt[e.Source.Value] = now;
-        QueueHitsAround(e.Receiver, e.Source, source, settings);
+        _hitAt[harvested.Value] = now;
+        QueueHitsAround(player, harvested, source, settings, now, via);
     }
 
-    private void QueueHitsAround(EntityId player, EntityId harvested, EntityInfo harvestedInfo, HarvestSettings settings)
+    private void QueueHitsAround(EntityId player, EntityId harvested, EntityInfo harvestedInfo, HarvestSettings settings, long now, string via)
     {
         double areaMeters = HarvestRules.AreaMeters(settings.AreaSizeMeters);
         WorldPosition center = harvestedInfo.Position;
@@ -1081,10 +1102,13 @@ public sealed partial class PerennialCropsMod : Mod
         EntityQueryResult found = Queries.EntitiesInBox(center, new WorldPosition(half, 1_000_000_000.0, half), harvested, Queries.MaxEntities);
         if (!found.Ok)
         {
+            HitSeenLine($"{via} of {harvestedInfo.TemplateName} {harvested.Value} by player {player.Value}: the area query failed");
             return;
         }
         var plants = new List<(EntityId Root, EntityId Target, Point3 At)>();
-        bool planted = false;
+        // Kiln's crop answer for the stage itself: after the killing blow its root may no longer offer a hit, so TargetOf alone missed it.
+        bool? plantedAnswer = Planted(harvested);
+        bool planted = plantedAnswer == true;
         foreach (EntityId candidate in found.Entities)
         {
             EntityInfo? info = candidate.Value == 0 ? null : Spawn.Inspect(candidate);
@@ -1094,13 +1118,13 @@ public sealed partial class PerennialCropsMod : Mod
                 continue;
             }
             HarvestResult target = Harvesting.TargetOf(candidate);
-            if (!target.Ok || !target.Planted)
-            {
-                continue;
-            }
             if (target.Target == harvested)
             {
                 planted = true;
+                continue;
+            }
+            if (!target.Ok || !target.Planted)
+            {
                 continue;
             }
             // Only the ripe stage: an earlier one gives fewer drops (a young tree, a small Aloe).
@@ -1113,6 +1137,10 @@ public sealed partial class PerennialCropsMod : Mod
         if (!planted)
         {
             // A wild plant of the same kind: area harvest is for planted ones only.
+            if (plantedAnswer == null)
+            {
+                HitSeenLine($"{via} of {harvestedInfo.TemplateName} {harvested.Value} by player {player.Value}: Kiln couldn't tell whether it was planted, nothing else hit");
+            }
             return;
         }
         double link = _hitStages.TryGetValue(harvestedInfo.TemplateName!, out bool tree) && tree ? HarvestTerrain.TreeLinkMeters : HarvestTerrain.CropLinkMeters;
@@ -1134,9 +1162,22 @@ public sealed partial class PerennialCropsMod : Mod
             {
                 _hitLines++;
                 string which = settings.HarvestAnyCrop ? "ripe planted plant(s)" : "ripe planted plant(s) of the same kind";
-                Log.Info($"player {player.Value} harvested {harvestedInfo.TemplateName}: {queued} more {which} in the {areaMeters:0.#} m square queued for a harvesting hit ({plants.Count - (keep?.Count ?? plants.Count)} beyond other terrain)");
+                Log.Info($"player {player.Value} harvested {harvestedInfo.TemplateName} ({via}): {queued} more {which} in the {areaMeters:0.#} m square queued for a harvesting hit ({plants.Count - (keep?.Count ?? plants.Count)} beyond other terrain)");
             }
         });
+    }
+
+    /// <summary>Why a hit harvest of a hit stage went no further: the first lines of a world at Info, then Debug.</summary>
+    private void HitSeenLine(string line)
+    {
+        if (_hitLines++ < MaxDiagnosticLines)
+        {
+            Log.Info("hit harvest: " + line);
+        }
+        else
+        {
+            Log.Debug("hit harvest: " + line);
+        }
     }
 
     private void SendHit(uint player, uint root)
@@ -1372,6 +1413,12 @@ public sealed partial class PerennialCropsMod : Mod
     {
         _sliderLabelWidth = WidestLabel(ui, "Grid Width", "Grid Length", "Row Length", "Max Plants", "Crop Spacing", "Tree Spacing");
         ui.SectionDivider("Area Planting");
+        if (PlantingConflict() is string other)
+        {
+            // 1.7.2: another grid-planting mod is loaded, so Area Planting stays off whatever is picked below.
+            ui.Text(new Color(255, 190, 80, 255), PlantingConflicts.Label(other));
+            ui.Tooltip($"{other} plants its own patterns through the game's placement, which would set off Area Planting at every spot it plants. Area Planting stays off while it is loaded.");
+        }
         // One control for Area Planting and its Mode (1.6.2): both keys stay in the file, so Off keeps the pattern and Toggle Area Planting brings it back.
         int mode = Math.Clamp((int)planting.PlantingMode, 0, PlantingModeLabels.Length - 1);
         int areaPlanting = planting.AreaPlanting ? mode + 1 : 0;
@@ -1400,8 +1447,15 @@ public sealed partial class PerennialCropsMod : Mod
         {
             ui.TextDisabled("Spacing Below 0.75 m Uses 0.75 m");
         }
+        if (!planting.AllowCloserThanVanilla && HeldSeedlingNeeds(planting) is double needs)
+        {
+            // 1.7.2: the held seedling needs more room than its spacing (its placement blocker), so its spacing is that.
+            ui.TextDisabled(string.Create(CultureInfo.InvariantCulture, $"Held Seedling Needs {needs:0.##} m"));
+            ui.Tooltip("The game keeps this much room around this seedling, so Area Planting spaces it at least this far apart.");
+        }
         Toggle(ui, _planting, "sameSoilOnly", "Same Soil Only", planting.SameSoilOnly, "Plants only on the soil the seedling you planted stands on.");
         Toggle(ui, _planting, "snapToRows", "Snap To Rows", planting.SnapToRows, "Aiming next to a planted crop lines the pattern, and the seedling you plant, up with its rows.");
+        Toggle(ui, _planting, "naturalPlanting", "Natural Planting", planting.NaturalPlanting, "Each plant is nudged a little off the grid, like planting by hand. The rows stay roughly aligned.");
         Toggle(ui, _planting, "showPreview", "Show Preview", planting.ShowPreview, "Marks the spots on the ground while you hold a seedling: green planted, yellow beyond your seedlings, red blocked.");
         bool grid = plantingOn && current == PlantingMode.Grid;
         bool row = plantingOn && current == PlantingMode.Row;
@@ -1434,6 +1488,18 @@ public sealed partial class PerennialCropsMod : Mod
             Change(_planting, "plantFromBaseStorage", pickedSources != 0);
         }
         Toggle(ui, _planting, "seedlingToasts", "Seedling Toasts", planting.SeedlingToasts, "After Replant mode or Area Planting uses your seedlings, a notification says which, how many, and how many you have left.");
+    }
+
+    /// <summary>The room the held seedling needs, when it is more than the spacing set for it (crop or tree) and the game's clearance; else null.</summary>
+    private double? HeldSeedlingNeeds(PlantingSettings planting)
+    {
+        if (!GameInput.Available || GameInput.HeldItem is not ItemId held || NameOf(held) is not string name || !AreaPlanner.IsSeedling(name))
+        {
+            return null;
+        }
+        double footprint = FootprintOf(held);
+        double spacing = AreaPlanner.ClampSpacing(AreaPlanner.IsTree(name) ? planting.TreeSpacing : planting.CropSpacing);
+        return footprint > Math.Max(spacing, AreaPlanner.CropClearance) ? footprint : null;
     }
 
     private void Toggle(UiDraw ui, ConfigFile? file, string key, string label, bool current, string tip, bool inactive = false)

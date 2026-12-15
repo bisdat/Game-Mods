@@ -1,7 +1,7 @@
 {
   "id": "perennial-crops",
   "name": "Perennial Crops",
-  "version": "1.7.2",
+  "version": "1.7.5",
   "description": "Planted crops keep producing after harvest, the way the game's own banana, coconut and coffee do, with one regrowth time and an optional shared growth time. Harvesting one also harvests the ripe ones of the same kind around it, planted trees and bushes included, and planting a seedling plants the spots around it. Shift+F6 opens the settings.",
   "authors": [
     "Fuzen777"
@@ -27,9 +27,34 @@
   },
   "changelog": [
     {
+      "version": "1.7.5",
+      "date": "2026-12-14",
+      "notes": [
+        "Replant and Off - the game's own perennials (banana, coconut, coffee, date palm, hazelnut) behave as in the game again: harvesting one no longer hides the tree until it regrows. Hide While Regrowing now leaves them alone in Regrow mode too; Regrowth Time still applies to them there."
+      ]
+    },
+    {
+      "version": "1.7.4",
+      "date": "2026-12-13",
+      "notes": [
+        "Natural Planting - new setting, off by default. Area Planting nudges each plant a little off the grid, like planting by hand, so rows stay roughly aligned without looking ruler-straight. The preview shows the same spots."
+      ]
+    },
+    {
+      "version": "1.7.3",
+      "date": "2026-12-13",
+      "notes": [
+        "Replant and Off - crops harvested by another mod that takes the produce itself, such as Kiln Auto Loot, are now removed and replanted too, instead of regrowing.",
+        "Hit Plants and Fell Trees - now start from the hit that cuts or fells the planted plant or tree, so bamboo, bushes and trees around it are harvested too."
+      ]
+    },
+    {
       "version": "1.7.2",
       "date": "2026-12-13",
       "notes": [
+        "Area Planting - turns itself off while Embervale Cultivation or Multi Planter (Planting QoL) is loaded, since they plant their own grids. A notification and the settings window say so.",
+        "Spacing - a plant that needs more room than Crop Spacing or Tree Spacing, such as a berry bush or a yucca, gets the room the game gives it. The settings window shows it for the seedling in your hand.",
+        "Steep Spots - spots on a slope too steep for a seedling are skipped, like the edge of a raised bed.",
         "Includes upstream 1.7.1 live Mode and Regrowth Time changes. Requires Kiln 0.2.0-dev.32.38 or newer.",
         "Snap To Rows checks the soil at the snapped destination. Terrain-aware harvesting keeps separate Hit Plants and Fell Trees controls and queues overlapping targets only once."
       ]

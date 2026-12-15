@@ -117,6 +117,11 @@ Check(HarvestRules.DecideWild(false, false, false, 100, 100) == WildDecision.Wai
 Check(HarvestRules.DecideWild(false, false, false, 1_600, 1_500) == WildDecision.Remove, "wild, loot accepted 1.5 s ago (no empty state to read): removed");
 Check(HarvestRules.DecideWild(false, false, false, 9_000, null) == WildDecision.Wait, "wild, no answer and still full after 9 s: wait");
 Check(HarvestRules.DecideWild(false, false, false, 10_000, null) == WildDecision.NotLooted, "wild, still full after 10 s: the loot didn't happen, left alone");
+// 1.7.3: a ripe stage emptied with no loot seen (Kiln Auto Loot takes in place) counts as a harvest only after it was seen with produce.
+Check(HarvestRules.EmptiedUnseen(wasFull: true, emptyNow: true), "unseen take: seen full, now empty: a harvest");
+Check(!HarvestRules.EmptiedUnseen(wasFull: false, emptyNow: true), "unseen take: empty at the first read (regrowing from before): left alone");
+Check(!HarvestRules.EmptiedUnseen(wasFull: true, emptyNow: false), "unseen take: still full: nothing");
+Check(HarvestRules.DecideWild(false, true, true, 0, 0, removePlanted: true) == WildDecision.Remove, "unseen take in Replant mode: a planted, emptied crop is removed at once");
 Check(HarvestRules.DecideWild(false, true, true, 0, 0) == WildDecision.Planted, "planted and emptied: refills, never removed");
 Check(HarvestRules.DecideWild(false, null, true, 4_900, 4_900) == WildDecision.Wait, "Kiln can't tell yet (its pass hasn't seen the plant): asked again, not left alone at once");
 Check(HarvestRules.DecideWild(false, null, true, 5_000, 5_000) == WildDecision.Unknown, "Kiln still can't tell after 5 s: left alone");
@@ -264,11 +269,17 @@ foreach (string component in new[]
 // Red mushrooms give 1 to 2: the refill gives the highest.
 Check(Equals(Stage("T1_Plant_Growth_Mushroom_2_harvest").Set.GetValueOrDefault("InteractionLootRefill.items[0].maxCount"), 2L), "red mushrooms: 2 per regrowth");
 
-// The game's own perennials only get the regrowth time (and the hiding), nothing copied over their refill.
-TemplatePatch coffee = Stage("Scatter_Loot_Wetland_Coffeetree_d_fruits_harvest_Playerplanted_Refill");
-Check(!coffee.CopyComponents.ContainsKey("InteractionLootRefill") && Equals(coffee.Set.GetValueOrDefault("InteractionLootRefill.waitTime.value"), 600_000_000_000L),
-    "coffee: its own refill, at the regrowth time");
-Check(ItemsOf(coffee.TemplateName).Count == 0, "coffee: its produce untouched");
+// 1.7.5: the game's own perennials get no boot patch (no hiding, no wait time): Mode is live, so a boot patch applied in Replant and Off too.
+string[] gamePerennials =
+{
+    "Scatter_Loot_Wetland_Coffeetree_d_fruits_harvest_Playerplanted_Refill", "Scatter_Loot_Wetland_Above_Bananaplant_01_e_fruits_harvest_PlayerPlanted_Refill",
+    "Scatter_Loot_Wetland_Above_Coconutpalm_01_e_fruits_harvest_PlayerPlanted_Refill", "Scatter_Loot_Desert_Above_Datepalm_01_e_fruits_harvest_PlayerPlanted_Refill",
+    "Scatter_Loot_DeepWoods_Hazelnut_d_nuts_harvest_Playerplanted_Refill",
+};
+Check(gamePerennials.All(name => plan.Patches.All(p => p.TemplateName != name)), "the game's perennials: no template patch");
+Check(gamePerennials.All(name => plan.PerennialStages.Contains(name) && plan.RefillWaits.Any(w => w.TemplateName == name)),
+    "the game's perennials: still taken by area harvest, regrowth time set while playing");
+Check(ItemsOf(gamePerennials[0]).Count == 0, "coffee: its produce untouched");
 
 // Growth: strawberry has three stages of factor 1, so 600 s is 200 s per stage, with no random stretch.
 TemplatePatch strawberry = plan.Patches.Single(p => p.TemplateName == "T2_Plant_Growth_Strawberry");
@@ -517,6 +528,113 @@ var gentle = HarvestTerrain.Reachable(harvested, stepCrops, HarvestTerrain.CropL
 Check(gentle.Reached.Count == stepCrops.Count, "harvest stop at other terrain: a field on a slope stays one field");
 var noGround = HarvestTerrain.Reachable(harvested, splitCrops, HarvestTerrain.CropLinkMeters, new FakeWorld(_ => 80, _ => 41u));
 Check(noGround.Unjudged && noGround.Reached.Count == splitCrops.Count, "harvest stop at other terrain: no ground under the harvested crop, every crop counts");
+
+// 1.7.2: the slope check. A spot that found ground within a metre is still too steep when the ground 0.22 m east or north of it rises or falls
+// more than 0.16 m (about 36 degrees); a gentle slope stays plantable, and the probes wait for the ray budget like the spots.
+var steepEdge = new FakeWorld(p => p.X > 101.3 ? 50 + (p.X - 101.3) * 2.0 : 50, _ => 41u);
+PlantingPlan edged = AreaPlanner.Plan(hand, pattern with { GridWidth = 5 }, open, steepEdge);
+Check(edged.Spots.Where(s => Math.Abs(s.Position.X - 101.25) < 1e-9).All(s => s.State == SpotState.TooSteep)
+      && edged.Spots.Where(s => s.Position.X < 101).All(s => s.State == SpotState.Plant),
+    $"slope check: the column at the foot of a 63 degree bank is too steep, the flat bed plantable (got {string.Join(", ", edged.Spots.Select(s => s.State))})");
+var gentleBed = new FakeWorld(p => 50 + (p.X - 100.25) * 0.6, _ => 41u);
+Check(AreaPlanner.Plan(hand, pattern, open, gentleBed).Spots.All(s => s.State == SpotState.Plant), "slope check: a 31 degree slope (0.13 m over 0.22 m) stays plantable");
+var cliff = new FakeWorld(p => p.Z > 200.4 && p.Z < 200.6 ? 80 : 50, _ => 41u);
+PlantingPlan nearCliff = AreaPlanner.Plan(hand, pattern, open, cliff);
+Check(nearCliff.Spots.Where(s => Math.Abs(s.Position.Z - 200.25) < 1e-9).All(s => s.State == SpotState.TooSteep),
+    "slope check: a probe that finds no ground (a drop or a wall) makes the spot too steep");
+Check(!nearCliff.HandOccupied && nearCliff.HandState == SpotState.Plant, "slope check: never on the planted spot itself (the game placed it)");
+var slopeBudget = new FakeWorld(p => p.X > 101.3 ? 50 + (p.X - 101.3) * 2.0 : 50, _ => 41u) { Budget = 4 };
+PlantingPlan budgeted;
+int slopeSteps = 0;
+do
+{
+    slopeBudget.NextStep();
+    budgeted = AreaPlanner.Plan(hand, pattern with { GridWidth = 5 }, open, slopeBudget);
+}
+while (budgeted.Pending && ++slopeSteps < 60);
+Check(!budgeted.Pending && slopeSteps > 3 && budgeted.Spots.Select(s => s.State).SequenceEqual(edged.Spots.Select(s => s.State)),
+    $"slope check: 4 rays a step, the probes wait like the spots and end with the same plan ({slopeSteps + 1} steps)");
+
+// 1.7.2: spacing per seedling. The footprint is the placement blocker sphere's reach (radius plus horizontal offset), from Kiln's game data (a
+// sphere's shape a bare number) or the dump's shape ({radius}), rounded up to 0.25 m; Allow Closer Than Vanilla keeps the setting as is.
+JsonNode kilnBerry = JsonNode.Parse("""
+{"path": "equipment.placementColliders", "type": "BlobArray", "value": [
+  {"dataArray": []},
+  {"dataArray": [
+    {"flags": {"isA": ["PlacementBlocker"]}, "offset": {"x": 0, "y": 0, "z": 0}, "enabled": true, "shape": 1.0},
+    {"flags": {"isA": ["Combat", "Interaction"]}, "offset": {"x": -0.0147, "y": 0.1027, "z": 0.014}, "enabled": true, "shape": {"radius": 0.55, "length": 0.9}}]}]}
+""")!;
+Check(PlantingFootprint.Of(PlantingFootprint.Read(kilnBerry)) == 1.0, "footprint: the berry bush's 1 m blocker sphere (Kiln's bare number), not its capsule");
+JsonNode dumpTree = JsonNode.Parse("""
+[{"dataArray": [
+  {"$type": "keen::ecs::SphereColliderData", "value": {"flags": {"isA": ["PlacementBlocker"], "checkAgainst": []}, "offset": {"x": 0.3, "y": 1.0, "z": 0.4}, "enabled": true, "shape": {"radius": 1.5}}},
+  {"$type": "keen::ecs::CapsuleColliderData", "value": {"flags": {"isA": ["Combat"], "checkAgainst": []}, "offset": {"x": 0, "y": 0.1, "z": 0}, "enabled": true, "shape": {"radius": 0.35, "length": 1.3}}}]}]
+""")!;
+List<ColliderReach> treeColliders = PlantingFootprint.Read(dumpTree);
+Check(treeColliders.Count == 2 && treeColliders.Count(c => c.Blocker) == 1 && Math.Abs(treeColliders.First(c => c.Blocker).Reach - 2.0) < 1e-9,
+    "footprint: the dump's form, a 1.5 m sphere 0.5 m off centre reaches 2 m (its height doesn't count)");
+Check(PlantingFootprint.Of(treeColliders) == 2.0, "footprint: the tree sapling needs 2 m");
+JsonNode bamboo = JsonNode.Parse("""
+[{"dataArray": [
+  {"flags": {"isA": ["Combat", "Sight"]}, "offset": {"x": 0, "z": 0}, "shape": {"radius": 0.69, "length": 30.2}},
+  {"flags": {"isA": ["Solid", "Combat"]}, "offset": {"x": 0, "z": 0}, "shape": {"halfSize": {"x": 0.4, "y": 2.0, "z": 1.1}}},
+  {"flags": {"isA": ["PlacementBlocker"]}, "offset": {"x": 0, "z": 0}, "enabled": false, "shape": 3.0}]}]
+""")!;
+Check(PlantingFootprint.Of(PlantingFootprint.Read(bamboo)) == 1.25, "footprint: no enabled blocker (bamboo): the largest collider counts, a box by its larger horizontal half");
+Check(PlantingFootprint.Of(PlantingFootprint.Read(JsonNode.Parse("[]"))) == 0 && PlantingFootprint.Of(PlantingFootprint.Read(null)) == 0, "footprint: none without colliders");
+Check(PlantingFootprint.Round(0.5953679084777832) == 0.75 && PlantingFootprint.Round(0.75) == 0.75 && PlantingFootprint.Round(2.01) == 2.25, "footprint: rounded up to 0.25 m");
+Check(PlantingFootprint.OfBounds(-1.1, -0.5, 1.1, 0.5) == 1.25 && PlantingFootprint.OfBounds(0, 0, 0, 0) == 0, "footprint from the placement box: half its larger side");
+Check(AreaPlanner.EffectiveSpacing(1.0, false, 2.25) == 2.25 && AreaPlanner.EffectiveSpacing(3.0, false, 2.25) == 3.0 && AreaPlanner.EffectiveSpacing(0.5, false, 0.5) == 0.75,
+    "effective spacing: the largest of the setting, the footprint and the game's clearance");
+Check(AreaPlanner.EffectiveSpacing(1.0, true, 2.25) == 1.0 && AreaPlanner.OccupiedRadius(1.0, true, 2.25) == 0.75, "Allow Closer Than Vanilla: the setting as is, footprint ignored");
+Check(AreaPlanner.OccupiedRadius(1.0, false, 1.0) == 1.0 && AreaPlanner.OccupiedRadius(1.0, false, 0.5) == 0.75, "clearance: the footprint when larger than the game's");
+PlantingPlan berryGrid = AreaPlanner.Plan(hand, pattern with { Spacing = 0.75, Footprint = 1.0 }, open, flat);
+Check(Math.Abs(berryGrid.Spacing - 1.0) < 1e-9 && berryGrid.Spots.All(s => Math.Abs(Math.Abs(s.Position.X - hand.X) % 1.0) < 1e-9),
+    $"a 1 m bush at crop spacing 0.75: planted 1 m apart (got {berryGrid.Spacing})");
+var nextToBush = new FakeWorld(_ => 50, _ => 41u, new Point3(101.15, 50, 200.25));
+Check(AreaPlanner.Plan(hand, pattern with { Footprint = 1.0, SnapToRows = false }, open, nextToBush).HandState == SpotState.Occupied
+      && AreaPlanner.Plan(hand, pattern with { SnapToRows = false }, open, nextToBush).HandState == SpotState.Plant, "a crop 0.9 m away: taken for a 1 m bush, free for a 0.75 m crop");
+
+// 1.7.2: other grid-planting mods turn Area Planting off while loaded; the first loaded one is named, by Kiln's name when it has one.
+Check(PlantingConflicts.Find(_ => null) == null, "conflicts: none loaded");
+Check(PlantingConflicts.Find(id => id == "multi-planter" ? "Planting QoL" : null) == "Planting QoL", "conflicts: Multi Planter loaded, Kiln's name shown");
+Check(PlantingConflicts.Find(id => id == "embervale-cultivation" ? "" : null) == "Embervale Cultivation", "conflicts: Embervale Cultivation loaded without a name");
+Check(PlantingConflicts.Mods.Select(m => m.Id).SequenceEqual(new[] { "embervale-cultivation", "multi-planter" }), "conflicts: the two known ids");
+Check(PlantingConflicts.Label("Embervale Cultivation") == "Area Planting Off: Embervale Cultivation Loaded", "conflicts: the toast");
+
+// 1.7.4: Natural Planting. Each spot but the planted one moves off the lattice by up to 20% of the spacing (less near the clearance), the same
+// way every time for the same lattice point, before it is judged; off, the layout is unchanged.
+var naturalPattern = pattern with { GridWidth = 7, GridLength = 7, NaturalPlanting = true };
+PlantingPlan naturalA = AreaPlanner.Plan(hand, naturalPattern, open, flat);
+PlantingPlan naturalB = AreaPlanner.Plan(new Point3(100.1, 50, 200.4), naturalPattern, open, new FakeWorld(_ => 50, _ => 41u));
+Check(naturalA.Spots.Select(s => s.Position).SequenceEqual(naturalB.Spots.Select(s => s.Position)), "natural planting: the same spots for the same lattice (preview and server agree, no shimmer within a voxel)");
+PlantingPlan latticeOnly = AreaPlanner.Plan(hand, naturalPattern with { NaturalPlanting = false }, open, flat);
+Check(latticeOnly.Spots.Select(s => s.Position).SequenceEqual(AreaPlanner.Plan(hand, pattern with { GridWidth = 7, GridLength = 7 }, open, flat).Spots.Select(s => s.Position))
+      && latticeOnly.Spots.All(s => Math.Abs((s.Position.X - hand.X) % 1.0) < 1e-9 && Math.Abs((s.Position.Z - hand.Z) % 1.0) < 1e-9), "natural planting off: the lattice as before");
+double naturalLimit = AreaPlanner.NaturalOffsetLimit(1.0, 0.75);
+Check(Math.Abs(naturalLimit - 0.125) < 1e-12 && AreaPlanner.NaturalOffsetLimit(4.0, 0.75) == 0.8 && AreaPlanner.NaturalOffsetLimit(0.75, 0.75) == 0
+      && AreaPlanner.NaturalOffsetLimit(1.0, 2.0) == 0, "natural planting: 20% of the spacing, less near the clearance, none at it");
+var latticeAll = latticeOnly.Spots.Select(s => s.Position).ToList();
+var movedAll = naturalA.Spots.Select(s => s.Position).ToList();
+Check(naturalA.Spots.Count == 48 && naturalA.ToPlant.Count() == 48, $"natural planting: every spot still planted on flat ground (got {naturalA.ToPlant.Count()})");
+var naturalSet = naturalA.Spots.Select(s => s.Position).Append(naturalA.Hand).ToList();
+double closest = naturalSet.SelectMany((p, i) => naturalSet.Skip(i + 1).Select(q => p.HorizontalDistance(q))).Min();
+Check(closest >= 0.75 - 1e-9, $"natural planting: no two plants closer than the game's clearance (closest {closest:0.###} m)");
+Check(naturalA.Spots.All(s => latticeAll.Any(l => l.HorizontalDistance(s.Position) <= naturalLimit + 1e-9)) && naturalA.Spots.Count(s => !latticeAll.Contains(s.Position)) > 40,
+    "natural planting: each spot within its limit of a lattice point, nearly all moved");
+PlantingPlan naturalTrees = AreaPlanner.Plan(hand, naturalPattern with { Spacing = 4.0 }, open, flat);
+Check(naturalTrees.Spots.Any(s => Math.Abs(s.Position.X - hand.X) % 4.0 > 0.2) && naturalTrees.Spots.All(s => naturalTrees.Spots.All(o => o == s || o.Position.HorizontalDistance(s.Position) >= 4.0 * 0.6 - 1e-9)),
+    "natural planting: trees move up to 0.8 m, never closer than 60% of their spacing");
+Check(AreaPlanner.Plan(hand, naturalPattern with { Spacing = 0.75 }, open, flat).Spots.Select(s => s.Position).SequenceEqual(AreaPlanner.Plan(hand, pattern with { GridWidth = 7, GridLength = 7, Spacing = 0.75 }, open, flat).Spots.Select(s => s.Position)),
+    "natural planting at the minimum spacing: no room, nothing moves");
+PlantingPlan naturalBush = AreaPlanner.Plan(hand, naturalPattern with { Spacing = 1.0, Footprint = 1.0 }, open, flat);
+Check(naturalBush.Spots.Select(s => s.Position).SequenceEqual(AreaPlanner.Plan(hand, pattern with { GridWidth = 7, GridLength = 7, Footprint = 1.0 }, open, flat).Spots.Select(s => s.Position)),
+    "natural planting: a 1 m bush at 1 m spacing has no room to move");
+Check(naturalA.Hand == latticeOnly.Hand && naturalA.HandState == SpotState.Plant, "natural planting: the seedling planted by hand never moves");
+var naturalBed = new FakeWorld(_ => 50, p => InBed(p) ? 41u : InBorder(p) ? 7u : 3u);
+PlantingPlan naturalFill = AreaPlanner.Plan(bedHand, bedPattern with { NaturalPlanting = true }, open, naturalBed);
+Check(naturalFill.ToPlant.All(s => InBed(s.Position)) && naturalFill.ToPlant.Count() >= 85 && naturalFill.Spots.All(s => s.State != SpotState.Plant || InBed(s.Position)),
+    $"natural planting with Fill Plot: moved spots are judged where they land, none on the border (got {naturalFill.ToPlant.Count()})");
 
 // Seedling counts: a base storage chest Streamlined Logistics also counted as linked counts once.
 var linkedIds = SeedlingCount.ParseIds("1252, 1300");

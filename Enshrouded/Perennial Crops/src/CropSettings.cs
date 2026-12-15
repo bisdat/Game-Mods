@@ -45,7 +45,7 @@ public sealed class CropSettings
 
     [Synced]
     [ConfigKey("hideWhileRegrowing")]
-    [Comment("Hide While Regrowing. A harvested crop hides its ripe model until it has produce again (in Replant and Off, only the game's own perennials regrow). Applies at the next start of the game.")]
+    [Comment("Hide While Regrowing. A harvested crop hides its ripe model until it has produce again, in Regrow mode. The game's own perennials (banana, coconut, coffee, date palm, hazelnut) never hide. Applies at the next start of the game.")]
     [RequiresRestart]
     public bool HideWhileRegrowing { get; set; } = true;
 }
@@ -115,6 +115,10 @@ public sealed class PlantingSettings
     [ConfigKey("snapToRows")]
     [Comment("Snap To Rows. Aiming next to a planted crop lines the pattern, and the seedling you plant, up with its rows.")]
     public bool SnapToRows { get; set; } = true;
+
+    [ConfigKey("naturalPlanting")]
+    [Comment("Natural Planting. Each plant is nudged a little off the grid, like planting by hand; the rows stay roughly aligned.")]
+    public bool NaturalPlanting { get; set; }
 
     [ConfigKey("showPreview")]
     [Comment("Show Preview. Marks the spots on the ground while you hold a seedling: green planted, yellow beyond your seedlings, red blocked.")]
