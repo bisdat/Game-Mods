@@ -481,3 +481,19 @@ Fuzen 14 Dec 2026: in live Mode (1.7.1 and later), harvesting the game's own per
 - Area harvest and Hold to Skip Replant start with interaction offers. Hit Plants and Fell Trees start with DynamicUpgrade roots. These searches still run synchronously at harvest time. The terrain, ripeness and duplicate-target checks remain in place.
 - Includes upstream changes through 1.7.5. Embervale Cultivation or Multi Planter disables Perennial Crops area planting, preview and Snap To Rows while loaded.
 - Test on a populated base after a fresh launch. Check the shared offer count in kiln.log, the component-read budget warning, planted versus wild Repot prompts, area harvest, felling and hold-to-skip in Replant mode.
+
+## 1.7.6 (not uploaded)
+
+Fuzen 19 Dec 2026: in Regrow mode, holding harvest on a regrowing crop should harvest it and then destroy it, while a quick press keeps it regrowing.
+
+- **Hold to Harvest Once** (was Hold to Skip Replant; config key `holdToSkipReplant` and default on unchanged): the client now times the hold (`GameInput.IsHeld(Interact)`, 0.5 s) in Regrow mode too and sends the crosshair spot as before (`SkipReplantMessage`, channel unchanged).
+- **Server, Regrow mode** (`HoldToSkip.cs`): `SkipReplantHarvest` accepts Regrow when the plan has made-perennial stages; `SkippableCrop` then wants a planted ripe stage of `_madeStages` with produce (no seedling needed). The game's own perennials (banana, coconut, coffee, date palm, hazelnut), artichoke and hit plants are left to the game, as in Off mode. The harvest is injected as the player's own, and its area harvest marks what it sends, as in Replant.
+- **Removal** (`OnLoot`): a loot of a marked crop in Regrow mode (`RemovesHeld`) joins the wild-plant watch with `RemovePlanted`, so `StepWildWatch` removes it through `RemoveHarvested` (ripe stage, then growth root) once its produce has left, exactly as Off mode does. `WildWatch.RemovePlanted` is now settable so a crop already watched picks the mark up.
+- **Notice**: "Harvested and Removed" in Regrow, "Harvested Without Replanting" in Replant.
+- **Window**: the toggle moved out of the Replant group to its own "Applies in Regrow and Replant Modes" hint after Growth Time, greyed in Off.
+- Nexus page: the line now covers Regrow.
+- Not seen in game yet in Regrow mode. The hold itself works: Fuzen's 13 Dec session logged a Hold to Skip Replant in Replant mode (17 removed, none replanted).
+
+## 1.8.0
+
+Nexus upload of 1.7.6 (same code), packaged 19 Dec 2026 after Fuzen tested 1.7.1 to 1.7.6 in game. The 1.7.1-1.7.6 changelog entries are merged into one 1.8.0 entry in kiln.mod.json and Changelog.mdbbcode.
