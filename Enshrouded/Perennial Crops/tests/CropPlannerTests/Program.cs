@@ -420,16 +420,17 @@ Check(AreaPlanner.Plan(hand, pattern, open, bumpy).Spots.All(s => s.State == Spo
 var crowded = new FakeWorld(_ => 50, _ => 41u, new Point3(101, 50, 200), new Point3(98.2, 50, 201.6));
 PlantingPlan snapped = AreaPlanner.Plan(new Point3(99.8, 50, 200.3), pattern, open, crowded);
 Check(snapped.Snapped && Math.Abs(snapped.Hand.X - 100) < 1e-9 && Math.Abs(snapped.Hand.Z - 200) < 1e-9, $"snap to rows: the aimed spot moves onto the crop's rows (got {snapped.Hand})");
-var edge = new FakeWorld(_ => 50, p => p.X < 100 ? 41u : 300u, new Point3(101, 50, 200))
-{
-    Voxel = p => p.X < 100 ? (ushort)0xab29 : (ushort)0xcd03
-};
-PlantingPlan boundary = AreaPlanner.Plan(new Point3(99.8, 50, 200.3), pattern, open, edge);
-Check(boundary.CursorMaterialAt(new Point3(100, 50, 200)) == 3, "cursor uses the destination voxel byte, not the aimed soil or 32-bit material ID");
-Check(boundary.CursorMaterialAt(new Point3(101, 50, 200)) == null, "moving onto a different row invalidates the cursor soil");
-Check(boundary.CursorMaterialAt(new Point3(100, 55, 200)) == null, "another floor cannot reuse cursor soil");
-Check(snapped.CursorMaterialAt(snapped.Hand) == null, "no packed voxel means no explicit cursor soil");
-Check(new GroundHit(50, 41, 0xff00).CursorMaterial == 0, "zero voxel material is explicit");
+var edge = new FakeWorld(p => p.X < 100 ? 50 : 49.5, p => p.X < 100 ? 41u : 300u, new Point3(101, 50, 200));
+Point3 edgeAim = new Point3(99.8, 50, 200.3);
+PlantingPlan boundary = AreaPlanner.Plan(edgeAim, pattern, open with { AllowedSoil = new uint[] { 41 } }, edge);
+Check(boundary.Snapped && boundary.HandState == SpotState.WrongSoil, "server refuses unsuitable soil across the snapped boundary");
+Check(AreaPlanner.Plan(edgeAim, pattern, open with { AllowedSoil = new uint[] { 300 } }, edge).HandState == SpotState.Plant,
+    "server accepts suitable soil at the snapped destination even when the aim is on unsuitable soil");
+Check(boundary.CursorTarget(new Point3(100, 50, 200)) == new Point3(100, 49.5, 200), "cursor uses the snapped ground height on a lower bed");
+Point3 otherRow = new Point3(101, 50, 200);
+Point3 otherFloor = new Point3(100, 55, 200);
+Check(boundary.CursorTarget(otherRow) == otherRow, "moving to a new row discards stale preview height");
+Check(boundary.CursorTarget(otherFloor) == otherFloor, "another floor cannot reuse the previous height");
 Check(snapped.Spots.Count(s => s.State == SpotState.Occupied) == 1, "a spot with a crop is occupied");
 Check(!AreaPlanner.Plan(new Point3(99.8, 50, 200.3), pattern with { SnapToRows = false }, open, crowded).Snapped, "no snapping when off");
 PlantingPlan free = AreaPlanner.Plan(new Point3(99.8, 50, 200.3), pattern, open with { GridSnapping = false }, crowded);
@@ -708,7 +709,6 @@ internal sealed class FakeWorld : IPlantingWorld
         _crops = crops;
     }
 
-    public Func<Point3, ushort>? Voxel { get; init; }
     public bool Knows => true;
 
     /// <summary>Ground answers a step, as Kiln's ray budget; answers already given are kept, as the mod's cache does.</summary>
@@ -731,7 +731,7 @@ internal sealed class FakeWorld : IPlantingWorld
         }
         var at = new Point3(x, 0, z);
         double y = _height(at);
-        GroundProbe probe = GroundProbe.Of(y <= fromY && y >= fromY - depth ? new GroundHit(y, _soil(at), Voxel?.Invoke(at)) : null);
+        GroundProbe probe = GroundProbe.Of(y <= fromY && y >= fromY - depth ? new GroundHit(y, _soil(at)) : null);
         _known[(x, z)] = probe;
         return probe;
     }

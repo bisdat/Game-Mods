@@ -1,7 +1,7 @@
 {
   "id": "perennial-crops",
   "name": "Perennial Crops",
-  "version": "1.8.0",
+  "version": "1.8.1-test.1",
   "description": "Planted crops keep producing after harvest, the way the game's own banana, coconut and coffee do, with one regrowth time and an optional shared growth time. Harvesting one also harvests the ripe ones of the same kind around it, planted trees and bushes included, and planting a seedling plants the spots around it. Shift+F6 opens the settings.",
   "authors": [
     "Fuzen777"
@@ -9,7 +9,7 @@
   "license": "MIT",
   "apiVersion": "0.2.57",
   "dependencies": {
-    "kiln": ">=0.2.0-dev.32.38"
+    "kiln": ">=0.2.0-dev.33"
   },
   "writes": [
     "InteractionOfferRuntime"
@@ -26,6 +26,13 @@
     "channel": "stable"
   },
   "changelog": [
+    {
+      "version": "1.8.1-test.1",
+      "date": "2026-12-21",
+      "notes": [
+        "Snap To Rows lets Kiln sample soil at the snapped cursor on each step. Requires Kiln dev.33 or newer."
+      ]
+    },
     {
       "version": "1.8.0",
       "date": "2026-12-19",

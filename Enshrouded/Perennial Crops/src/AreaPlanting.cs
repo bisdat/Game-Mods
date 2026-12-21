@@ -1071,7 +1071,7 @@ public sealed partial class PerennialCropsMod
                     _mod.GroundUnknown(result.Reason);
                     return GroundProbe.Unknown;
                 }
-                probe = GroundProbe.Of(result.Hit is VoxelRayHit hit ? new GroundHit(hit.Position.Y, hit.Material, hit.Voxel) : null);
+                probe = GroundProbe.Of(result.Hit is VoxelRayHit hit ? new GroundHit(hit.Position.Y, hit.Material) : null);
             }
             catch (Exception error) when (error is KilnUnavailableException || error is InvalidOperationException || error is ArgumentException)
             {
@@ -1319,8 +1319,7 @@ public sealed partial class PerennialCropsMod
             Point3 snapped = AreaPlanner.Snap(new Point3(aimed.X, aimed.Y, aimed.Z), preview.Plan.Crops, preview.Plan.Spacing, out bool onRows);
             if (onRows)
             {
-                byte? soil = preview.Plan.CursorMaterialAt(snapped);
-                SnapCursorTo(soil.HasValue ? preview.Plan.Hand : snapped, soil);
+                SnapCursorTo(preview.Plan.CursorTarget(snapped));
             }
             else
             {
@@ -1567,8 +1566,8 @@ public sealed partial class PerennialCropsMod
         }
     }
 
-    /// <summary>Use the snapped voxel when sampled. Until then, leave material validation to Kiln and the server.</summary>
-    private void SnapCursorTo(Point3 spot, byte? soil)
+    /// <summary>Kiln dev.33+ samples the live terrain at the target on each cursor step.</summary>
+    private void SnapCursorTo(Point3 spot)
     {
         if (!BuildCursor.Available)
         {
@@ -1599,7 +1598,7 @@ public sealed partial class PerennialCropsMod
         try
         {
             WorldPosition target = new WorldPosition(spot.X, spot.Y, spot.Z);
-            if (!_snapCursor.SetTargetWithMaterial(target, Vector3.UnitY, soil))
+            if (!_snapCursor.SetTarget(target, Vector3.UnitY))
             {
                 // A refused update can leave the previous target active.
                 ClearSnapTarget();
