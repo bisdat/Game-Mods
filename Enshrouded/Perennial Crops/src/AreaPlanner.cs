@@ -51,11 +51,7 @@ public readonly record struct Point3(double X, double Y, double Z)
 }
 
 /// <summary>The surface under a spot: its height and its voxel material.</summary>
-public readonly record struct GroundHit(double Y, uint Material, ushort? Voxel = null)
-{
-    // Kiln cursor input is the low byte of the packed voxel, not the material ID used by soil rules.
-    public byte? CursorMaterial => Voxel is ushort raw ? (byte)(raw & 0xff) : null;
-}
+public readonly record struct GroundHit(double Y, uint Material);
 
 /// <summary>A ground question's answer: <see cref="Known"/> with a <see cref="Hit"/> (or none: no ground), or not known yet (ask again).</summary>
 public readonly record struct GroundProbe(bool Known, GroundHit? Hit)
@@ -138,12 +134,10 @@ public sealed record PlantingPlan(Point3 Hand, bool Snapped, IReadOnlyList<Plann
     /// <summary>A planted crop already stands on the planted spot: the game refuses a seedling there, and the pattern is planted around it.</summary>
     public bool HandOccupied { get; init; }
 
-    public byte? HandVoxelMaterial { get; init; }
-
-    // The render thread may have snapped to a new row since the last server preview.
-    public byte? CursorMaterialAt(Point3 spot) =>
+    // Use the preview's ground height only while the cursor is still on that spot.
+    public Point3 CursorTarget(Point3 spot) =>
         Snapped && Hand.HorizontalDistance(spot) < 0.001 && Math.Abs(Hand.Y - spot.Y) <= AreaPlanner.HeightLimit
-            ? HandVoxelMaterial : null;
+            ? Hand : spot;
 
     /// <summary>How the planted spot itself judges (ground, soil, a crop there, the game's no-build checks), for a seedling the server plants
     /// there itself after a refused placement.</summary>
@@ -348,7 +342,6 @@ public static class AreaPlanner
             hand = VoxelCentre(hand);
         }
         uint? handMaterial = context.HandMaterial;
-        byte? cursorMaterial = null;
         bool pending = false;
         var soils = new Dictionary<uint, int>();
         if (world.Knows)
@@ -362,7 +355,6 @@ public static class AreaPlanner
             {
                 hand = hand with { Y = g.Y };
                 handMaterial ??= g.Material;
-                cursorMaterial = g.CursorMaterial;
             }
         }
         (int fx, int fz) = Forward(context.HeadingDegrees);
@@ -517,7 +509,7 @@ public static class AreaPlanner
                 }
             }
         }
-        return new PlantingPlan(hand, snapped, ordered, pending, spacing, crops, soils) { HandOccupied = handOccupied, HandState = handState, HandVoxelMaterial = cursorMaterial };
+        return new PlantingPlan(hand, snapped, ordered, pending, spacing, crops, soils) { HandOccupied = handOccupied, HandState = handState };
     }
 
     private delegate SpotState JudgeSpot(ref Point3 spot);
