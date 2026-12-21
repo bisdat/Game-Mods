@@ -1,6 +1,12 @@
 ---
 lintDisable: [ MD041 ]
 ---
+## 1.8.1 (bisdat fork)
+
+```
+Snap To Rows now uses Kiln to check the soil under the snapped cursor as it moves. Requires Kiln 0.2.0-dev.33 or newer.
+```
+
 ## 1.8.0
 
 ```

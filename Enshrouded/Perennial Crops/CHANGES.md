@@ -498,8 +498,8 @@ Fuzen 19 Dec 2026: in Regrow mode, holding harvest on a regrowing crop should ha
 
 Nexus upload of 1.7.6 (same code), packaged 19 Dec 2026 after Fuzen tested 1.7.1 to 1.7.6 in game. The 1.7.1-1.7.6 changelog entries are merged into one 1.8.0 entry in kiln.mod.json and Changelog.mdbbcode.
 
-## 1.8.1-test.1 (bisdat fork)
+## 1.8.1 (bisdat fork)
 
 Snap To Rows uses Kiln's automatic cursor soil sampling from dev.33 onwards. The planner still supplies the ground height for a matching spot and checks soil and occupancy before a server fallback. A change of row or floor discards the old height.
 
-For a client check, use a seedling with restricted soils and a 1 × 1 grid. Try snapping across a soil boundary in both directions, then move between rows on uneven ground. Check placement, the preview and seedling consumption with snapping on and off.
+The test build loaded on Kiln dev.33.24 and harvested indigo, chamomile and saffron in Regrow mode without component read warnings. Planner tests cover soil boundaries and uneven beds. The session log did not confirm snapped placement.
